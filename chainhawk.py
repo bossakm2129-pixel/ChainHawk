@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-ChainHawk v4.1 - Lightweight taint-aware static scanner.
+ChainHawk v4.2 - Lightweight taint-aware static scanner for JavaScript/TypeScript and Python.
 
 Usage:
-    python chainhawk.py --url https://github.com/juice-shop/juice-shop
-    python chainhawk.py --path ./local_repo
-    python chainhawk.py --url <repo> --truth ground_truth.json --json results.json
-    python chainhawk.py --path . --fail-on high      (exit code 1 if High/Critical found)
+    python3 chainhawk.py --url https://github.com/juice-shop/juice-shop
+    python3 chainhawk.py --path ./local_repo
+    python3 chainhawk.py --url <repo> --truth ground_truth.json --json results.json
+    python3 chainhawk.py --path . --fail-on high      (exit code 1 if High/Critical found)
 
 Only scan code you own or are authorized to test.
 """
@@ -29,7 +29,7 @@ try:
 except ImportError:
     requests = None
 
-VERSION = "4.1"
+VERSION = "4.2"
 
 BANNER = r"""
  ██████╗██╗  ██╗ █████╗ ██╗███╗   ██╗██╗  ██╗ █████╗ ██╗    ██╗██╗  ██╗
@@ -38,7 +38,7 @@ BANNER = r"""
 ██║     ██╔══██║██╔══██║██║██║╚██╗██║██╔══██║██╔══██║██║███╗██║██╔═██╗
 ╚██████╗██║  ██║██║  ██║██║██║ ╚████║██║  ██║██║  ██║╚███╔███╔╝██║  ██╗
  ╚═════╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚═╝  ╚═══╝╚═╝  ╚═╝╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝
-        v4.1 - Scoped Taint Tracking | Confidence Levels | Safe Report
+      v4.2 - Handler Param Sources | Multiline Rules | Calibrated Risk
 """
 
 # ----------------------------------------------------------------------------
@@ -52,7 +52,7 @@ LANG_BY_EXT = {
 SKIP_DIRS = {
     "test", "tests", "__tests__", "spec", "e2e", "cypress", "mock", "mocks", "__mocks__",
     "example", "examples", "docs", "node_modules", ".git", "dist", "build", "coverage",
-    "vendor", "venv", ".venv", "__pycache__", "bower_components",
+    "vendor", "venv", ".venv", "__pycache__", "bower_components", "scripts", "tools",
 }
 SKIP_PATH_PREFIXES = ("data/static",)
 SKIP_NAME_PARTS = (".spec.", ".test.", ".min.", ".bundle.", ".d.ts")
@@ -60,7 +60,7 @@ SKIP_NAMES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml"}
 MAX_FILE_BYTES = 1_500_000
 MAX_ZIP_BYTES = 300 * 1024 * 1024
 SCOPE_WINDOW = 150          # a tainted variable "expires" after this many lines
-CONTEXT_LINES = 5           # how many lines a sink statement may span
+CONTEXT_LINES = 5           # default number of lines a sink statement may span
 
 SEV_RANK = {"Low": 1, "Medium": 2, "High": 3, "Critical": 4}
 CONF_WEIGHT = {"High": 1.0, "Medium": 0.75, "Low": 0.5}
@@ -84,6 +84,10 @@ SOURCE_RE = re.compile(
 # Values read from a database are "second-order" sources (lower confidence).
 DB_SOURCE_RE = re.compile(r"\.(?:findOne|findByPk|findAll|findById|findOrCreate)\s*\(")
 
+# Express handlers written as: ({ query, body, params }: Request, res, next) => ...
+HANDLER_PARAM_RE = re.compile(r"\(\s*\{\s*([^}]*?)\s*\}\s*:\s*Request\b")
+REQUEST_PART_NAMES = {"query", "body", "params", "headers", "cookies"}
+
 SANITIZER_CALL_RE = re.compile(
     r"(?<![\w$])(?:parseInt|parseFloat|Number|Boolean|encodeURIComponent|encodeURI|escapeHtml|"
     r"escape|sanitize\w*|DOMPurify\.sanitize|path\.basename|basename|isInt|isUUID|isNumeric|"
@@ -96,7 +100,7 @@ ASSIGN_RE = re.compile(
 )
 DESTRUCT_RE = re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s*\{([^}]*)\}\s*=\s*(.*)$")
 
-# Heuristic scope reset (top-level function / python def starts a new scope)
+# Heuristic scope reset (a top-level function / python def starts a new scope)
 RESET_RE = {
     "js": re.compile(r"^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\b|"
                      r"^module\.exports\b|^export\s+(?:default|class)\b"),
@@ -134,6 +138,17 @@ def rhs_origin(rhs, state):
     return None
 
 
+def seed_from_params(raw, lineno, state):
+    """({ query, body }: Request, ...) => ...  ->  those names hold request data."""
+    m = HANDLER_PARAM_RE.search(raw)
+    if not m:
+        return
+    for part in m.group(1).split(","):
+        name = part.split(":")[-1].split("=")[0].strip()
+        if name in REQUEST_PART_NAMES:
+            state[name] = (lineno, "request")
+
+
 def update_state(state, lines, i):
     raw = lines[i]
     lineno = i + 1
@@ -159,7 +174,7 @@ def update_state(state, lines, i):
     if origin:
         state[name] = (lineno, origin)
     elif op != "+=":
-        state.pop(name, None)          # clean reassignment clears taint
+        state.pop(name, None)          # a clean reassignment clears taint
 
 
 def first_argument(text):
@@ -215,14 +230,15 @@ def rule(**kw):
     kw.setdefault("confidence", "Low")
     kw.setdefault("first_arg", False)
     kw.setdefault("flags", 0)
+    kw.setdefault("ctx_lines", CONTEXT_LINES)
     return kw
 
 
 RULES = [
-    rule(id="eval", name="Code Injection via eval()", sink=r"(?<![\w$.])eval\s*\(",
+    rule(id="eval", name="Code Injection via eval()", langs=("js",), sink=r"(?<![\w$.])eval\s*\(",
          severity="Critical", score=9.8, cwe="CWE-95", needs_taint=True,
          untainted=dict(name="eval() Usage (Input Not Tainted)", severity="Low", score=3.0),
-         fix="Never eval() user-influenced data. Use a safe parser (JSON.parse, math expression lib).",
+         fix="Never eval() user-influenced data. Use a safe parser (JSON.parse, a math expression library).",
          verify="Trace the evaluated value back to a request/DB source. If an attacker controls any part of it, code execution is possible."),
     rule(id="eval", name="Code Injection via eval()/exec()", langs=("py",),
          sink=r"(?<![\w.])(?:eval|exec)\s*\(", severity="Critical", score=9.8, cwe="CWE-95",
@@ -234,8 +250,8 @@ RULES = [
          sink=r"\bnew\s+Function\s*\(|\bvm\.(?:runIn\w+|compileFunction)\s*\(|\bnew\s+vm\.Script\s*\(",
          severity="Critical", score=9.5, cwe="CWE-94", needs_taint=True,
          untainted=dict(name="Dynamic Code Execution (Input Not Tainted)", severity="Low", score=3.0),
-         fix="Avoid dynamic code generation. vm is not a security boundary.",
-         verify="Confirm attacker data reaches the code string; sandbox escapes in vm are well documented."),
+         fix="Avoid dynamic code generation. The vm module is not a security boundary.",
+         verify="Confirm attacker data reaches the code string; vm sandbox escapes are well documented."),
     rule(id="cmd", name="Command Injection (Tainted)", langs=("js",),
          sink=r"(?<![\w$.])(?:exec|execSync|spawn|spawnSync|execFile|execFileSync)\s*\(|\bchild_process\.\w+\s*\(",
          requires=r"child_process", severity="Critical", score=9.8, cwe="CWE-78", needs_taint=True,
@@ -258,12 +274,11 @@ RULES = [
          fix="Never build $where JavaScript strings from input. Use structured query operators.",
          verify="Check that user input is concatenated into the $where expression."),
     rule(id="nosqli", name="NoSQL Operator Injection (Request Data in Query)", langs=("js",),
-         sink=r"\.(?:find|findOne|findOneAndUpdate|updateOne|updateMany|update|deleteOne|deleteMany|remove)\s*\(\s*"
-              r"\{[^}]*(?:req|request)\.(?:body|query|params)\.\w+",
+         sink=r"\.(?:find|findOne|findOneAndUpdate|updateOne|updateMany|update|deleteOne|deleteMany|remove)\s*\(",
          requires=r"(?i)mongo|collection|marsdb|nedb", severity="High", score=7.5, cwe="CWE-943",
-         needs_taint=True,
+         needs_taint=True, ctx_lines=6,
          fix="Cast values to expected types (String(), Number()) and reject objects before querying.",
-         verify="Send an object (e.g. {\"$ne\": null}) instead of a scalar in a test environment and see if the filter changes."),
+         verify="In a test environment, send an object like {\"$ne\": null} instead of a scalar and check whether the filter changes."),
     rule(id="xss", name="DOM XSS Sink (Tainted)", langs=("js",),
          sink=r"\.(?:innerHTML|outerHTML)\s*=(?!=)|\bdocument\.write(?:ln)?\s*\(|\.insertAdjacentHTML\s*\(",
          severity="High", score=7.5, cwe="CWE-79", needs_taint=True,
@@ -272,19 +287,19 @@ RULES = [
     rule(id="xss_ng", name="Angular Sanitizer Bypass (Tainted)", langs=("js",),
          sink=r"\bbypassSecurityTrust(?:Html|Script|Style|Url|ResourceUrl)\s*\(",
          severity="High", score=7.5, cwe="CWE-79", needs_taint=True,
-         untainted=dict(name="Angular Sanitizer Bypass (Unverified)", severity="Medium", score=5.0),
+         untainted=dict(name="Angular Sanitizer Bypass (Unverified)", severity="Low", score=2.5),
          fix="Avoid bypassSecurityTrust*. Let Angular's sanitizer handle untrusted content.",
          verify="Check if the trusted value originates from route params, query params or API data."),
     rule(id="ssrf", name="SSRF (Tainted URL)", langs=("js",),
          sink=r"(?<![\w$.])(?:fetch|axios|got|needle|request)\s*\(|\baxios\.(?:get|post|put|delete|head|request)\s*\(|\bhttps?\.(?:get|request)\s*\(",
          severity="High", score=8.0, cwe="CWE-918", needs_taint=True, first_arg=True,
          fix="Allowlist hosts, resolve and block internal/private IP ranges.",
-         verify="Check whether the destination URL is attacker-controlled and what internal hosts are reachable."),
+         verify="Check whether the destination URL is attacker-controlled and which internal hosts are reachable."),
     rule(id="ssrf", name="SSRF (Tainted URL)", langs=("py",),
          sink=r"\brequests\.(?:get|post|put|delete|head|request)\s*\(|\burllib\.request\.urlopen\s*\(|\bhttpx\.(?:get|post|request)\s*\(",
          severity="High", score=8.0, cwe="CWE-918", needs_taint=True, first_arg=True,
          fix="Allowlist hosts, resolve and block internal/private IP ranges.",
-         verify="Check whether the destination URL is attacker-controlled and what internal hosts are reachable."),
+         verify="Check whether the destination URL is attacker-controlled and which internal hosts are reachable."),
     rule(id="path", name="Path Traversal (Tainted Path)", langs=("js",),
          sink=r"\bfs(?:\.promises)?\.(?:readFile|readFileSync|createReadStream|writeFile|writeFileSync|appendFile|unlink|unlinkSync|readdir|readdirSync)\s*\(|"
               r"\b(?:res|response)\.(?:sendFile|download)\s*\(|(?<![\w$.])sendFile\s*\(",
@@ -316,6 +331,11 @@ RULES = [
          severity="High", score=7.5, cwe="CWE-611", confidence="Medium",
          fix="Disable entity expansion / external entity loading in the XML parser.",
          verify="Check whether the parser handles user-uploaded or user-supplied XML."),
+    rule(id="xxe", name="XML Parsing (Review for XXE)", langs=("js",),
+         sink=r"\blibxml\w*\.parseXml\w*\s*\(|\bparseXml(?:String)?\s*\(",
+         severity="Medium", score=5.5, cwe="CWE-611", confidence="Low",
+         fix="Make sure external entities / DTD loading are disabled in the XML parser.",
+         verify="Check the parser options and whether the XML comes from user uploads."),
     rule(id="secret", name="Hardcoded Secret", langs=("js", "py", "cfg"),
          sink=r"(?i)\b[\w$.]*(?:api[_-]?key|apikey|passw(?:or)?d|secret|token|private[_-]?key)[\w$]*"
               r"\s*[:=]\s*['\"`]([^'\"`\s]{8,})['\"`]",
@@ -348,13 +368,13 @@ RULES = [
          verify="Check if this code path runs in production and not only in local tests."),
     rule(id="debug", name="Debug Mode Enabled", langs=("py",), sink=r"\.run\([^)]*debug\s*=\s*True",
          severity="Medium", score=5.0, cwe="CWE-489",
-         fix="Disable debug mode in production (Werkzeug debugger allows code execution).",
+         fix="Disable debug mode in production (the Werkzeug debugger allows code execution).",
          verify="Check whether this entry point is used in production."),
     rule(id="csrf", name="Missing CSRF Protection", group=True,
          sink=r"\b(?:app|router)\.(?:post|put|delete|patch)\s*\(|@\w+\.route\(.*methods\s*=\s*\[[^\]]*['\"](?:POST|PUT|DELETE|PATCH)",
          unless_file=r"(?i)csurf|csrf|xsrf|CSRFProtect",
          severity="Low", score=3.0, cwe="CWE-352", confidence="Low",
-         fix="Add CSRF tokens (or SameSite cookies). Note: token-in-header APIs (Bearer JWT) are less exposed.",
+         fix="Add CSRF tokens (or SameSite cookies). Token-in-header APIs (Bearer JWT) are less exposed.",
          verify="CSRF matters mainly when authentication relies on cookies. Check how the session is carried."),
 ]
 
@@ -393,10 +413,10 @@ def is_comment(line):
     return line.strip().startswith(("//", "#", "*", "/*", "<!--"))
 
 
-def build_context(lines, i, start_col):
+def build_context(lines, i, start_col, span=CONTEXT_LINES):
     parts = [lines[i][start_col:]]
     if not lines[i].rstrip().endswith(";"):
-        for j in range(i + 1, min(i + CONTEXT_LINES, len(lines))):
+        for j in range(i + 1, min(i + span, len(lines))):
             parts.append(lines[j])
             if lines[j].rstrip().endswith(";"):
                 break
@@ -406,6 +426,9 @@ def build_context(lines, i, start_col):
 def scan_content(rel, content, lang):
     lines = content.splitlines()
     rules = RULES_BY_LANG.get(lang, [])
+    # Frontend components/services hold UI labels, not real secrets.
+    if "/frontend/" in "/" + rel or rel.endswith((".component.ts", ".service.ts")):
+        rules = [r for r in rules if r["id"] != "secret"]
     if not rules:
         return []
     requires_cache, unless_cache = {}, {}
@@ -420,15 +443,18 @@ def scan_content(rel, content, lang):
             state.clear()
         for k in [k for k, (ln, _) in state.items() if lineno - ln > SCOPE_WINDOW]:
             del state[k]
+        if lang == "js":
+            seed_from_params(raw, lineno, state)
 
         for r in rules:
             m = r["_sink"].search(raw)
             if not m:
                 continue
             if r["_requires"] is not None:
-                if r["id"] + r["name"] not in requires_cache:
-                    requires_cache[r["id"] + r["name"]] = bool(r["_requires"].search(content))
-                if not requires_cache[r["id"] + r["name"]]:
+                ck = r["id"] + r["name"]
+                if ck not in requires_cache:
+                    requires_cache[ck] = bool(r["_requires"].search(content))
+                if not requires_cache[ck]:
                     continue
             if r["_unless_file"] is not None:
                 if r["id"] not in unless_cache:
@@ -438,7 +464,7 @@ def scan_content(rel, content, lang):
             if r.get("validate") and not r["validate"](raw, m):
                 continue
 
-            ctx = build_context(lines, i, m.start())
+            ctx = build_context(lines, i, m.start(), r["ctx_lines"])
             if r["_extra"] is not None and not r["_extra"].search(ctx):
                 continue
             if r["_skip_if"] is not None and r["_skip_if"].search(ctx):
@@ -520,11 +546,11 @@ def group_findings(findings):
 
 
 def calc_risk(findings):
-    """Severity/confidence driven, independent of repo size, diminishing returns."""
+    """Severity/confidence driven, independent of repo size, slow saturation."""
     vals = sorted((f["score"] * CONF_WEIGHT[f["confidence"]] for f in findings), reverse=True)
     risk = 0.0
     for idx, s in enumerate(vals):
-        risk += (10.0 - risk) * (s / 10.0) * (1.0 if idx == 0 else 0.35)
+        risk += (10.0 - risk) * (s / 10.0) * (1.0 if idx == 0 else 0.12)
     return round(min(risk, 10.0), 1)
 
 
@@ -689,10 +715,13 @@ def main():
         print(f" [{f['severity']:<8} {f['score']:<4} {f['confidence']:<6}] {f['name']} - {f['file']}:{f['line']}")
 
     if args.truth:
-        recall, hits, misses = evaluate(findings, args.truth)
-        print(f"\n📏 Recall vs ground truth: {len(hits)}/{len(hits) + len(misses)} = {recall:.0%}")
-        for t in misses:
-            print(f"   MISSED: {t['file']} {t.get('cwe', '')}")
+        if not os.path.isfile(args.truth):
+            print(f"\n[!] Ground truth file not found: {args.truth}")
+        else:
+            recall, hits, misses = evaluate(findings, args.truth)
+            print(f"\n📏 Recall vs ground truth: {len(hits)}/{len(hits) + len(misses)} = {recall:.0%}")
+            for t in misses:
+                print(f"   MISSED: {t['file']} {t.get('cwe', '')}")
 
     with open(args.out, "w", encoding="utf-8") as fh:
         fh.write(gen_html(findings, total, risk, target))
