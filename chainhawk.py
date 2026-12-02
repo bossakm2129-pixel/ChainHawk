@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ChainHawk v5.0 - Lightweight taint-aware static scanner for JavaScript/TypeScript and Python.
+ChainHawk v5.1 - Taint-aware static scanner for JavaScript/TypeScript and Python.
 
 Usage:
     python3 chainhawk.py --url https://github.com/juice-shop/juice-shop
@@ -23,7 +23,7 @@ import sys
 import tempfile
 import zipfile
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from urllib.parse import urlparse
 
@@ -32,17 +32,14 @@ try:
 except ImportError:
     requests = None
 
-VERSION = "5.0"
+VERSION = "5.1"
 
-BANNER = r"""
- ██████╗██╗  ██╗ █████╗ ██╗███╗   ██╗██╗  ██╗ █████╗ ██╗    ██╗██╗  ██╗
-██╔════╝██║  ██║██╔══██╗██║████╗  ██║██║  ██║██╔══██╗██║    ██║██║ ██╔╝
-██║     ███████║███████║██║██╔██╗ ██║███████║███████║██║ █╗ ██║█████╔╝
-██║     ██╔══██║██╔══██╗██║██║╚██╗██║██╔══██╗██╔══██╗██║███╗██║██╔═██╗
-╚██████╗██║  ██║██╔══██╗██║██║ ╚████║██║  ██║██║  ██║╚███╔███╔╝██║  ██╗
- ╚═════╝╚═╝  ╚═╝╚═╝╚═╝╚═╝╚═╝ ╚═══╝╚═╝  ╚═╝╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝
-      v5.0 - Python AST Engine | Safer Downloads | Improved Taint Analysis
-"""
+BANNER = (
+    "\n=============================================================\n"
+    f"  CHAINHAWK v{VERSION}\n"
+    "  Python AST Engine | Safer Downloads | Improved Taint Analysis\n"
+    "=============================================================\n"
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -65,9 +62,7 @@ SKIP_DIRS = {
 
 SKIP_PATH_PREFIXES = ("data/static",)
 SKIP_NAME_PARTS = (".spec.", ".test.", ".min.", ".bundle.", ".d.ts")
-SKIP_NAMES = {
-    "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
-}
+SKIP_NAMES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml"}
 
 MAX_FILE_BYTES = 1_500_000
 MAX_ZIP_BYTES = 300 * 1024 * 1024
@@ -86,6 +81,7 @@ DUMMY_WORDS = (
 )
 
 IDENT = r"[A-Za-z_$][\w$]*"
+
 
 # ---------------------------------------------------------------------------
 # Data model
@@ -113,6 +109,9 @@ class TaintState:
     variables: dict = field(default_factory=dict)
 
     def set(self, name, line, origin):
+        if origin is None:
+            self.variables.pop(name, None)
+            return
         self.variables[name] = (line, origin)
 
     def clear_name(self, name):
@@ -168,443 +167,242 @@ def rule(**kwargs):
 
 RULES = [
     rule(
-        id="eval",
-        name="Code Injection via eval()",
-        langs=("js",),
+        id="eval", name="Code Injection via eval()", langs=("js",),
         sink=r"(?<![\w$.])eval\s*\(",
-        severity="Critical",
-        score=9.8,
-        cwe="CWE-95",
-        needs_taint=True,
-        untainted={
-            "name": "eval() Usage (Input Not Tainted)",
-            "severity": "Low",
-            "score": 3.0,
-        },
+        severity="Critical", score=9.8, cwe="CWE-95", needs_taint=True,
+        untainted={"name": "eval() Usage (Input Not Tainted)", "severity": "Low", "score": 3.0},
         fix="Never pass user-influenced data to eval(). Use JSON.parse or a safe expression parser.",
         verify="Trace the evaluated value back to request, database, file, or environment input.",
     ),
     rule(
-        id="eval",
-        name="Code Injection via eval()/exec()",
-        langs=("py",),
+        id="eval", name="Code Injection via eval()/exec()", langs=("py",),
         sink=r"(?<![\w.])(?:eval|exec)\s*\(",
-        severity="Critical",
-        score=9.8,
-        cwe="CWE-95",
-        needs_taint=True,
-        ast_only=True,
-        untainted={
-            "name": "eval()/exec() Usage (Input Not Tainted)",
-            "severity": "Low",
-            "score": 3.0,
-        },
+        severity="Critical", score=9.8, cwe="CWE-95", needs_taint=True, ast_only=True,
+        untainted={"name": "eval()/exec() Usage (Input Not Tainted)", "severity": "Low", "score": 3.0},
         fix="Use ast.literal_eval, JSON parsing, or an explicit parser instead of eval()/exec().",
         verify="Check whether any portion of the evaluated expression is attacker-controlled.",
     ),
     rule(
-        id="dyncode",
-        name="Dynamic Code Execution",
-        langs=("js",),
-        sink=(
-            r"\bnew\s+Function\s*\("
-            r"|\bvm\.(?:runIn\w+|compileFunction)\s*\("
-            r"|\bnew\s+vm\.Script\s*\("
-        ),
-        severity="Critical",
-        score=9.5,
-        cwe="CWE-94",
-        needs_taint=True,
-        untainted={
-            "name": "Dynamic Code Execution (Input Not Tainted)",
-            "severity": "Low",
-            "score": 3.0,
-        },
+        id="dyncode", name="Dynamic Code Execution", langs=("js",),
+        sink=(r"\bnew\s+Function\s*\(|\bvm\.(?:runIn\w+|compileFunction)\s*\("
+              r"|\bnew\s+vm\.Script\s*\("),
+        severity="Critical", score=9.5, cwe="CWE-94", needs_taint=True,
+        untainted={"name": "Dynamic Code Execution (Input Not Tainted)", "severity": "Low", "score": 3.0},
         fix="Avoid dynamic code generation. The Node.js vm module is not a security boundary.",
         verify="Confirm attacker-controlled data reaches the generated code string.",
     ),
     rule(
-        id="cmd",
-        name="Command Injection",
-        langs=("js",),
-        sink=(
-            r"(?<![\w$.])(?:exec|execSync|spawn|spawnSync|execFile|execFileSync)\s*\("
-            r"|\bchild_process\.\w+\s*\("
-        ),
+        id="cmd", name="Command Injection", langs=("js",),
+        sink=(r"(?<![\w$.])(?:exec|execSync|spawn|spawnSync|execFile|execFileSync)\s*\("
+              r"|\bchild_process\.\w+\s*\("),
         requires=r"child_process",
-        severity="Critical",
-        score=9.8,
-        cwe="CWE-78",
-        needs_taint=True,
+        severity="Critical", score=9.8, cwe="CWE-78", needs_taint=True,
         fix="Use execFile() with an argument array and an allowlist. Avoid shell string construction.",
         verify="Check whether user input reaches a command string or argument without strict validation.",
     ),
     rule(
-        id="cmd",
-        name="Command Injection",
-        langs=("py",),
+        id="cmd", name="Command Injection", langs=("py",),
         sink=r"\bos\.(?:system|popen)\s*\(|\bsubprocess\.\w+\s*\(",
-        severity="Critical",
-        score=9.8,
-        cwe="CWE-78",
-        needs_taint=True,
-        ast_only=True,
+        severity="Critical", score=9.8, cwe="CWE-78", needs_taint=True, ast_only=True,
         fix="Pass an argument list, avoid shell=True, and validate commands against an allowlist.",
         verify="Check whether user input reaches the command string, executable, or arguments.",
     ),
     rule(
-        id="sqli",
-        name="SQL Injection",
-        sink=(
-            r"\.(?:query|execute|executemany|raw|queryRawUnsafe)\s*\("
-        ),
-        extra=(
-            r"(?is)\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b.*"
-            r"(?:[\"']\s*\+|\+\s*[\"']|\$\{|\.format\(|\bf[\"']|[\"']\s*%\s*[\w(])"
-        ),
-        severity="Critical",
-        score=9.1,
-        cwe="CWE-89",
-        needs_taint=True,
-        untainted={
-            "name": "SQL Built by String Interpolation (Unverified)",
-            "severity": "Medium",
-            "score": 5.5,
-        },
+        id="sqli", name="SQL Injection",
+        sink=r"\.(?:query|execute|executemany|raw|queryRawUnsafe)\s*\(",
+        extra=(r"(?is)\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b.*"
+               r"(?:[\"']\s*\+|\+\s*[\"']|\$\{|\.format\(|\bf[\"']|[\"']\s*%\s*[\w(])"),
+        severity="Critical", score=9.1, cwe="CWE-89", needs_taint=True,
+        untainted={"name": "SQL Built by String Interpolation (Unverified)", "severity": "Medium", "score": 5.5},
         fix="Use parameterized queries, bound parameters, or prepared statements.",
         verify="Confirm that interpolated values are attacker-controlled and not strictly validated.",
     ),
     rule(
-        id="nosqli",
-        name="NoSQL Injection ($where)",
-        langs=("js",),
+        id="nosqli", name="NoSQL Injection ($where)", langs=("js",),
         sink=r"\$where\s*:",
-        severity="High",
-        score=8.6,
-        cwe="CWE-943",
-        needs_taint=True,
+        severity="High", score=8.6, cwe="CWE-943", needs_taint=True,
         fix="Never build $where JavaScript expressions from user input. Use structured query operators.",
         verify="Check whether user input is concatenated into the $where expression.",
     ),
     rule(
-        id="nosqli",
-        name="NoSQL Operator Injection",
-        langs=("js",),
-        sink=(
-            r"\.(?:find|findOne|findOneAndUpdate|updateOne|updateMany"
-            r"|update|deleteOne|deleteMany|remove)\s*\("
-        ),
+        id="nosqli", name="NoSQL Operator Injection", langs=("js",),
+        sink=(r"\.(?:find|findOne|findOneAndUpdate|updateOne|updateMany"
+              r"|update|deleteOne|deleteMany|remove)\s*\("),
         requires=r"(?i)mongo|collection|marsdb|nedb",
-        severity="High",
-        score=7.5,
-        cwe="CWE-943",
-        needs_taint=True,
-        ctx_lines=6,
+        severity="High", score=7.5, cwe="CWE-943", needs_taint=True, ctx_lines=6,
         fix="Cast query values to expected types and reject object inputs before querying.",
         verify="Send an object such as {\"$ne\": null} in a test environment and inspect the resulting filter.",
     ),
     rule(
-        id="xss",
-        name="DOM XSS Sink",
-        langs=("js",),
-        sink=(
-            r"\.(?:innerHTML|outerHTML)\s*=(?!=)"
-            r"|\bdocument\.write(?:ln)?\s*\("
-            r"|\.insertAdjacentHTML\s*\("
-        ),
-        severity="High",
-        score=7.5,
-        cwe="CWE-79",
-        needs_taint=True,
+        id="xss", name="DOM XSS Sink", langs=("js",),
+        sink=(r"\.(?:innerHTML|outerHTML)\s*=(?!=)|\bdocument\.write(?:ln)?\s*\("
+              r"|\.insertAdjacentHTML\s*\("),
+        severity="High", score=7.5, cwe="CWE-79", needs_taint=True,
         fix="Use textContent, safe templating, and output encoding.",
         verify="Check whether attacker-controlled data reaches an HTML-execution sink.",
     ),
     rule(
-        id="xss_ng",
-        name="Angular Sanitizer Bypass",
-        langs=("js",),
+        id="xss_ng", name="Angular Sanitizer Bypass", langs=("js",),
         sink=r"\bbypassSecurityTrust(?:Html|Script|Style|Url|ResourceUrl)\s*\(",
-        severity="High",
-        score=7.5,
-        cwe="CWE-79",
-        needs_taint=True,
-        untainted={
-            "name": "Angular Sanitizer Bypass (Unverified)",
-            "severity": "Low",
-            "score": 2.5,
-        },
+        severity="High", score=7.5, cwe="CWE-79", needs_taint=True,
+        untainted={"name": "Angular Sanitizer Bypass (Unverified)", "severity": "Low", "score": 2.5},
         fix="Avoid bypassSecurityTrust* APIs. Let Angular sanitize untrusted content.",
         verify="Check whether route parameters, query parameters, or API data reach the bypass call.",
     ),
     rule(
-        id="ssrf",
-        name="SSRF",
-        langs=("js",),
-        sink=(
-            r"(?<![\w$.])(?:fetch|axios|got|needle|request)\s*\("
-            r"|\baxios\.(?:get|post|put|delete|head|request)\s*\("
-            r"|\bhttps?\.(?:get|request)\s*\("
-        ),
-        severity="High",
-        score=8.0,
-        cwe="CWE-918",
-        needs_taint=True,
-        first_arg=True,
+        id="ssrf", name="SSRF", langs=("js",),
+        sink=(r"(?<![\w$.])(?:fetch|axios|got|needle|request)\s*\("
+              r"|\baxios\.(?:get|post|put|delete|head|request)\s*\("
+              r"|\bhttps?\.(?:get|request)\s*\("),
+        severity="High", score=8.0, cwe="CWE-918", needs_taint=True, first_arg=True,
         fix="Allowlist destinations, resolve DNS, and block private/internal IP ranges.",
         verify="Check whether the URL or host is attacker-controlled and which internal services are reachable.",
     ),
     rule(
-        id="ssrf",
-        name="SSRF",
-        langs=("py",),
-        sink=(
-            r"\brequests\.(?:get|post|put|delete|head|request)\s*\("
-            r"|\burllib\.request\.urlopen\s*\("
-            r"|\bhttpx\.(?:get|post|request)\s*\("
-        ),
-        severity="High",
-        score=8.0,
-        cwe="CWE-918",
-        needs_taint=True,
-        first_arg=True,
-        ast_only=True,
+        id="ssrf", name="SSRF", langs=("py",),
+        sink=(r"\brequests\.(?:get|post|put|delete|head|request)\s*\("
+              r"|\burllib\.request\.urlopen\s*\("
+              r"|\bhttpx\.(?:get|post|request)\s*\("),
+        severity="High", score=8.0, cwe="CWE-918", needs_taint=True, first_arg=True, ast_only=True,
         fix="Allowlist destinations, resolve DNS, and block private/internal IP ranges.",
         verify="Check whether the URL or host is attacker-controlled and which internal services are reachable.",
     ),
     rule(
-        id="path",
-        name="Path Traversal",
-        langs=("js",),
-        sink=(
-            r"\bfs(?:\.promises)?\.(?:readFile|readFileSync|createReadStream"
-            r"|writeFile|writeFileSync|appendFile|unlink|unlinkSync"
-            r"|readdir|readdirSync)\s*\("
-            r"|\b(?:res|response)\.(?:sendFile|download)\s*\("
-            r"|(?<![\w$.])sendFile\s*\("
-        ),
-        severity="High",
-        score=7.8,
-        cwe="CWE-22",
-        needs_taint=True,
-        first_arg=True,
+        id="path", name="Path Traversal", langs=("js",),
+        sink=(r"\bfs(?:\.promises)?\.(?:readFile|readFileSync|createReadStream"
+              r"|writeFile|writeFileSync|appendFile|unlink|unlinkSync"
+              r"|readdir|readdirSync)\s*\("
+              r"|\b(?:res|response)\.(?:sendFile|download)\s*\("
+              r"|(?<![\w$.])sendFile\s*\("),
+        severity="High", score=7.8, cwe="CWE-22", needs_taint=True, first_arg=True,
         fix="Resolve paths and ensure they remain inside an allowlisted base directory.",
         verify="Test traversal payloads such as ../ and absolute paths against the endpoint.",
     ),
     rule(
-        id="path",
-        name="Path Traversal",
-        langs=("py",),
-        sink=(
-            r"(?<![\w.])open\s*\("
-            r"|\bsend_file\s*\("
-            r"|\bsend_from_directory\s*\("
-            r"|\bos\.(?:remove|unlink|listdir)\s*\("
-        ),
-        severity="High",
-        score=7.8,
-        cwe="CWE-22",
-        needs_taint=True,
-        first_arg=True,
-        ast_only=True,
+        id="path", name="Path Traversal", langs=("py",),
+        sink=(r"(?<![\w.])open\s*\(|\bsend_file\s*\(|\bsend_from_directory\s*\("
+              r"|\bos\.(?:remove|unlink|listdir)\s*\("),
+        severity="High", score=7.8, cwe="CWE-22", needs_taint=True, first_arg=True, ast_only=True,
         fix="Use werkzeug.utils.secure_filename and verify the resolved path remains in the base directory.",
         verify="Test traversal payloads such as ../ and absolute paths against the endpoint.",
     ),
     rule(
-        id="redirect",
-        name="Open Redirect",
+        id="redirect", name="Open Redirect",
         sink=r"\b(?:res|response)\.redirect\s*\(|(?<![\w.$])redirect\s*\(",
-        severity="Medium",
-        score=6.1,
-        cwe="CWE-601",
-        needs_taint=True,
-        first_arg=True,
+        severity="Medium", score=6.1, cwe="CWE-601", needs_taint=True, first_arg=True,
         fix="Redirect only to exact allowlisted targets; do not rely on substring checks.",
         verify="Check whether arbitrary external URLs are accepted and how allowlists compare values.",
     ),
     rule(
-        id="ssti",
-        name="Server-Side Template Injection",
-        sink=(
-            r"\brender_template_string\s*\("
-            r"|\b(?:ejs|pug|jade|handlebars|nunjucks)\.(?:render|compile|renderString)\s*\("
-        ),
-        severity="High",
-        score=8.5,
-        cwe="CWE-1336",
-        needs_taint=True,
+        id="ssti", name="Server-Side Template Injection",
+        sink=(r"\brender_template_string\s*\("
+              r"|\b(?:ejs|pug|jade|handlebars|nunjucks)\.(?:render|compile|renderString)\s*\("),
+        severity="High", score=8.5, cwe="CWE-1336", needs_taint=True,
         fix="Never compile templates from user input. Pass data as template variables only.",
         verify="Check whether the template source, rather than only template data, is attacker-controlled.",
     ),
     rule(
-        id="deser",
-        name="Unsafe Deserialization",
-        langs=("py",),
+        id="deser", name="Unsafe Deserialization", langs=("py",),
         sink=r"\bpickle\.loads?\s*\(|\byaml\.load\s*\(|\bmarshal\.loads?\s*\(",
         skip_if=r"SafeLoader|safe_load",
-        severity="Critical",
-        score=9.0,
-        cwe="CWE-502",
-        needs_taint=True,
-        ast_only=True,
-        untainted={
-            "name": "Unsafe Deserialization API (Unverified)",
-            "severity": "Medium",
-            "score": 5.0,
-        },
+        severity="Critical", score=9.0, cwe="CWE-502", needs_taint=True, ast_only=True,
+        untainted={"name": "Unsafe Deserialization API (Unverified)", "severity": "Medium", "score": 5.0},
         fix="Use yaml.safe_load or JSON. Never deserialize untrusted data with pickle.",
         verify="Check whether the deserialized data can originate from a user or untrusted network source.",
     ),
     rule(
-        id="xxe",
-        name="XXE: External Entities Enabled",
+        id="xxe", name="XXE: External Entities Enabled",
         sink=r"\bnoent\s*:\s*true|\bresolve_entities\s*=\s*True",
-        severity="High",
-        score=7.5,
-        cwe="CWE-611",
-        confidence="Medium",
+        severity="High", score=7.5, cwe="CWE-611", confidence="Medium",
         fix="Disable entity expansion and external entity loading in XML parsers.",
         verify="Check whether the parser processes user-supplied or uploaded XML.",
     ),
     rule(
-        id="xxe",
-        name="XML Parsing: Review for XXE",
-        langs=("js",),
+        id="xxe", name="XML Parsing: Review for XXE", langs=("js",),
         sink=r"\blibxml\w*\.parseXml\w*\s*\(|\bparseXml(?:String)?\s*\(",
-        severity="Medium",
-        score=5.5,
-        cwe="CWE-611",
-        confidence="Low",
+        severity="Medium", score=5.5, cwe="CWE-611", confidence="Low",
         fix="Disable external entities and DTD loading in the XML parser.",
         verify="Inspect parser options and whether XML originates from user uploads.",
     ),
     rule(
-        id="secret",
-        name="Hardcoded Secret",
-        langs=("js", "py", "cfg"),
-        sink=(
-            r"(?i)\b[\w$.]*(?:api[_-]?key|apikey|passw(?:or)?d|secret"
-            r"|token|private[_-]?key)[\w$]*\s*[:=]\s*"
-            r"['\"`]([^'\"`\s]{8,})['\"`]"
-        ),
+        id="secret", name="Hardcoded Secret", langs=("js", "py", "cfg"),
+        sink=(r"(?i)\b[\w$.]*(?:api[_-]?key|apikey|passw(?:or)?d|secret"
+              r"|token|private[_-]?key)[\w$]*\s*[:=]\s*"
+              r"['\"`]([^'\"`\s]{8,})['\"`]"),
         validate=validate_secret,
-        severity="High",
-        score=7.0,
-        cwe="CWE-798",
-        confidence="Medium",
+        severity="High", score=7.0, cwe="CWE-798", confidence="Medium",
         fix="Move secrets to environment variables or a secrets manager and rotate exposed values.",
         verify="Confirm the value is a real credential, not a label or test fixture, and rotate it if necessary.",
     ),
     rule(
-        id="privkey",
-        name="Hardcoded Private Key",
-        langs=("js", "py", "cfg"),
+        id="privkey", name="Hardcoded Private Key", langs=("js", "py", "cfg"),
         sink=r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
-        severity="High",
-        score=8.0,
-        cwe="CWE-798",
-        confidence="High",
+        severity="High", score=8.0, cwe="CWE-798", confidence="High",
         fix="Never commit private keys. Load them from secure storage and rotate exposed keys.",
         verify="Check whether the key is used for TLS, JWT signing, or other production cryptography.",
     ),
     rule(
-        id="jwtnone",
-        name="JWT 'none' Algorithm Allowed",
+        id="jwtnone", name="JWT 'none' Algorithm Allowed",
         sink=r"algorithms\s*:\s*\[\s*['\"]none['\"]",
-        severity="High",
-        score=8.0,
-        cwe="CWE-347",
-        confidence="Medium",
+        severity="High", score=8.0, cwe="CWE-347", confidence="Medium",
         fix="Pin an explicit strong algorithm allowlist when verifying JWTs.",
         verify="Attempt verification of an unsigned token in a controlled test environment.",
     ),
     rule(
-        id="hash",
-        name="Weak Hash Algorithm",
-        sink=(
-            r"\bcreateHash\s*\(\s*['\"](?:md5|sha1)['\"]"
-            r"|\bhashlib\.(?:md5|sha1)\s*\("
-        ),
-        severity="Medium",
-        score=5.3,
-        cwe="CWE-327",
-        confidence="Medium",
+        id="hash", name="Weak Hash Algorithm",
+        sink=r"\bcreateHash\s*\(\s*['\"](?:md5|sha1)['\"]|\bhashlib\.(?:md5|sha1)\s*\(",
+        severity="Medium", score=5.3, cwe="CWE-327", confidence="Medium",
         fix="Use bcrypt or Argon2 for passwords and SHA-256 or stronger for integrity.",
         verify="Check whether the hash protects passwords, tokens, or other security-sensitive data.",
     ),
     rule(
-        id="cors",
-        name="Permissive CORS",
-        sink=(
-            r"Access-Control-Allow-Origin['\"]?\s*[,:].*\*"
-            r"|\borigin\s*:\s*['\"]\*['\"]"
-            r"|(?<![\w$.])cors\(\s*\)"
-            r"|\bCORS\(\s*app\s*\)"
-        ),
-        severity="Medium",
-        score=5.0,
-        cwe="CWE-942",
-        confidence="Medium",
+        id="cors", name="Permissive CORS",
+        sink=(r"Access-Control-Allow-Origin['\"]?\s*[,:].*\*"
+              r"|\borigin\s*:\s*['\"]\*['\"]"
+              r"|(?<![\w$.])cors\(\s*\)|\bCORS\(\s*app\s*\)"),
+        severity="Medium", score=5.0, cwe="CWE-942", confidence="Medium",
         fix="Allow specific trusted origins only.",
         verify="Check whether credentials or cookies are sent and whether sensitive endpoints are exposed.",
     ),
     rule(
-        id="tls",
-        name="TLS Verification Disabled",
-        sink=(
-            r"rejectUnauthorized\s*:\s*false"
-            r"|\bverify\s*=\s*False"
-            r"|NODE_TLS_REJECT_UNAUTHORIZED['\"]?\]?\s*=\s*['\"]?0"
-        ),
-        severity="Medium",
-        score=5.9,
-        cwe="CWE-295",
-        confidence="Medium",
+        id="tls", name="TLS Verification Disabled",
+        sink=(r"rejectUnauthorized\s*:\s*false|\bverify\s*=\s*False"
+              r"|NODE_TLS_REJECT_UNAUTHORIZED['\"]?\]?\s*=\s*['\"]?0"),
+        severity="Medium", score=5.9, cwe="CWE-295", confidence="Medium",
         fix="Keep certificate verification enabled; use a custom CA bundle when required.",
         verify="Check whether the code path runs in production or only in local development.",
     ),
     rule(
-        id="debug",
-        name="Debug Mode Enabled",
-        langs=("py",),
+        id="debug", name="Debug Mode Enabled", langs=("py",),
         sink=r"\.run\([^)]*debug\s*=\s*True",
-        severity="Medium",
-        score=5.0,
-        cwe="CWE-489",
-        ast_only=True,
+        severity="Medium", score=5.0, cwe="CWE-489", ast_only=True,
         fix="Disable debug mode in production. Development debuggers can enable code execution.",
         verify="Check whether this entry point is used in production deployments.",
     ),
     rule(
-        id="csrf",
-        name="Missing CSRF Protection",
-        group=True,
-        sink=(
-            r"\b(?:app|router)\.(?:post|put|delete|patch)\s*\("
-            r"|@\w+\.route\(.*methods\s*=\s*\[[^\]]*['\"](?:POST|PUT|DELETE|PATCH)"
-        ),
+        id="csrf", name="Missing CSRF Protection", group=True,
+        sink=(r"\b(?:app|router)\.(?:post|put|delete|patch)\s*\("
+              r"|@\w+\.route\(.*methods\s*=\s*\[[^\]]*['\"](?:POST|PUT|DELETE|PATCH)"),
         unless_file=r"(?i)csurf|csrf|xsrf|CSRFProtect",
-        severity="Low",
-        score=3.0,
-        cwe="CWE-352",
-        confidence="Low",
+        severity="Low", score=3.0, cwe="CWE-352", confidence="Low",
         fix="Add CSRF protection or use SameSite cookies where applicable.",
         verify="CSRF matters primarily when authentication relies on cookies rather than bearer tokens.",
     ),
 ]
 
-for item in RULES:
-    item["_sink"] = re.compile(item["sink"], item["flags"])
-    for key in ("requires", "extra", "skip_if", "unless_file"):
-        item["_" + key] = re.compile(item[key]) if item.get(key) else None
+for _item in RULES:
+    _item["_sink"] = re.compile(_item["sink"], _item["flags"])
+    for _key in ("requires", "extra", "skip_if", "unless_file"):
+        _item["_" + _key] = re.compile(_item[_key]) if _item.get(_key) else None
 
 RULES_BY_LANG = defaultdict(list)
-for item in RULES:
-    for language in item["langs"]:
-        RULES_BY_LANG[language].append(item)
+for _item in RULES:
+    for _lang in _item["langs"]:
+        RULES_BY_LANG[_lang].append(_item)
 
 
 # ---------------------------------------------------------------------------
-# Taint analysis
+# Taint analysis (regex engine)
 # ---------------------------------------------------------------------------
 
 SOURCE_RE = re.compile(
@@ -617,9 +415,7 @@ SOURCE_RE = re.compile(
     r"|(?<![\w.$])input\s*\("
 )
 
-DB_SOURCE_RE = re.compile(
-    r"\.(?:findOne|findByPk|findAll|findById|findOrCreate)\s*\("
-)
+DB_SOURCE_RE = re.compile(r"\.(?:findOne|findByPk|findAll|findById|findOrCreate)\s*\(")
 
 SANITIZER_CALL_RE = re.compile(
     r"(?<![\w$])(?:parseInt|parseFloat|Number|Boolean|encodeURIComponent|encodeURI"
@@ -638,10 +434,7 @@ DESTRUCT_RE = re.compile(
     r"^\s*(?:export\s+)?(?:const|let|var)\s*\{([^}]*)\}\s*=\s*(.*)$"
 )
 
-HANDLER_PARAM_RE = re.compile(
-    r"\(\s*\{\s*([^}]*?)\s*\}\s*:\s*Request\b"
-)
-
+HANDLER_PARAM_RE = re.compile(r"\(\s*\{\s*([^}]*?)\s*\}\s*:\s*Request\b")
 REQUEST_PART_NAMES = {"query", "body", "params", "headers", "cookies"}
 
 RESET_RE = {
@@ -656,9 +449,7 @@ RESET_RE = {
 
 @lru_cache(maxsize=4096)
 def variable_regex(name):
-    return re.compile(
-        r"(?<![\w$.])" + re.escape(name) + r"\b(?!\.length)(?!\s*:(?!:))"
-    )
+    return re.compile(r"(?<![\w$.])" + re.escape(name) + r"\b(?!\.length)(?!\s*:(?!:))")
 
 
 def taint_in_text(text, state, line):
@@ -692,7 +483,6 @@ def seed_from_params(raw, line, state):
     match = HANDLER_PARAM_RE.search(raw)
     if not match:
         return
-
     for part in match.group(1).split(","):
         name = part.split(":")[-1].split("=")[0].strip()
         if name in REQUEST_PART_NAMES:
@@ -705,11 +495,8 @@ def update_regex_state(state, lines, index):
 
     destruct = DESTRUCT_RE.match(raw)
     if destruct:
-        rhs = destruct.group(2) or (
-            lines[index + 1] if index + 1 < len(lines) else ""
-        )
+        rhs = destruct.group(2) or (lines[index + 1] if index + 1 < len(lines) else "")
         origin = rhs_origin(rhs, state, line)
-
         for part in destruct.group(1).split(","):
             name = part.split(":")[-1].split("=")[0].strip().lstrip(".")
             if re.fullmatch(IDENT, name or ""):
@@ -724,12 +511,10 @@ def update_regex_state(state, lines, index):
         return
 
     name, operator, rhs = assignment.groups()
-
     if not rhs.strip():
         rhs = lines[index + 1] if index + 1 < len(lines) else ""
 
     origin = rhs_origin(rhs, state, line)
-
     if origin:
         state.set(name, line, origin)
     elif operator != "+=":
@@ -744,7 +529,6 @@ def first_argument(text):
 
     while index < len(text):
         char = text[index]
-
         if quote:
             output.append(char)
             if char == "\\" and index + 1 < len(text):
@@ -752,27 +536,21 @@ def first_argument(text):
                 output.append(text[index])
             elif char == quote:
                 quote = None
-
         elif char in "'\"`":
             quote = char
             output.append(char)
-
         elif char in "([{":
             depth += 1
             output.append(char)
-
         elif char in ")]}":
             if depth == 0:
                 break
             depth -= 1
             output.append(char)
-
         elif char == "," and depth == 0:
             break
-
         else:
             output.append(char)
-
         index += 1
 
     return "".join(output)
@@ -782,134 +560,128 @@ def first_argument(text):
 # Python AST engine
 # ---------------------------------------------------------------------------
 
+PY_SOURCE_CALLS = {
+    "request.args.get", "request.form.get", "request.json.get",
+    "request.values.get", "request.get_json", "input",
+}
+PY_SANITIZER_CALLS = {"int", "float", "bool", "html.escape", "shlex.quote", "os.path.basename"}
+
+
 class PythonAstEngine:
-    """
-    AST-based analysis for Python files.
-
-    It improves on regex analysis by understanding:
-      - function calls and arguments
-      - assignments and augmented assignments
-      - function scopes
-      - imports
-      - with statements
-      - decorators
-    """
-
     def __init__(self, source, file_path):
         self.source = source
         self.file_path = file_path
         self.lines = source.splitlines()
         self.findings = []
         self.state = TaintState()
-        self.imported_names = set()
         self.tree = None
+        self.parsed = False
 
     def analyze(self):
         try:
             self.tree = ast.parse(self.source, filename=self.file_path)
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError):
             return []
-
-        self.collect_imports(self.tree)
-        self.walk(self.tree, scope_depth=0)
+        self.parsed = True
+        self.walk(self.tree)
         return self.findings
 
-    def collect_imports(self, tree):
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    self.imported_names.add(alias.asname or alias.name.split(".")[0])
-
-            elif isinstance(node, ast.ImportFrom):
-                if node.module:
-                    for alias in node.names:
-                        self.imported_names.add(alias.asname or alias.name)
-
-    def line_text(self, node):
-        start = max(node.lineno - 1, 0)
-        end = min(getattr(node, "end_lineno", node.lineno), len(self.lines))
-        return " ".join(part.strip() for part in self.lines[start:end])
-
-    def source_position(self, node):
-        return self.line_text(node)[:220]
-
-    def is_tainted_expression(self, node):
-        if node is None:
-            return None
-
-        if isinstance(node, ast.Name):
-            return self.state.origin_for(node.id, node.lineno)
-
-        if isinstance(node, ast.Attribute):
-            base = self.is_tainted_expression(node.value)
-            if base:
-                return base
-
-            dotted = self.unparse(node)
-            if SOURCE_RE.search(dotted):
-                return "request"
-
-        if isinstance(node, ast.Subscript):
-            return self.is_tainted_expression(node.value)
-
-        if isinstance(node, ast.Call):
-            dotted = self.unparse(node.func)
-
-            if dotted in {
-                "request.args.get", "request.form.get", "request.json.get",
-                "request.values.get", "request.data", "request.get_json",
-            }:
-                return "request"
-
-            if dotted in {
-                "int", "float", "bool", "str",
-                "html.escape", "shlex.quote",
-            }:
-                return None
-
-            for argument in node.args:
-                origin = self.is_tainted_expression(argument)
-                if origin:
-                    return origin
-
-            for keyword in node.keywords:
-                origin = self.is_tainted_expression(keyword.value)
-                if origin:
-                    return origin
-
-        if isinstance(node, ast.BinOp):
-            left = self.is_tainted_expression(node.left)
-            right = self.is_tainted_expression(node.right)
-            return left or right
-
-        if isinstance(node, ast.JoinedStr):
-            for value in node.values:
-                origin = self.is_tainted_expression(value)
-                if origin:
-                    return origin
-
-        if isinstance(node, ast.FormattedValue):
-            return self.is_tainted_expression(node.value)
-
-        if isinstance(node, ast.Tuple) or isinstance(node, ast.List):
-            for element in node.elts:
-                origin = self.is_tainted_expression(element)
-                if origin:
-                    return origin
-
-        if isinstance(node, ast.Dict):
-            for value in node.values:
-                origin = self.is_tainted_expression(value)
-                if origin:
-                    return origin
-
-        return None
-
-    def unparse(self, node):
+    @staticmethod
+    def unparse(node):
         try:
             return ast.unparse(node)
         except Exception:
             return ""
+
+    def line_text(self, node):
+        start = max(node.lineno - 1, 0)
+        end = min(getattr(node, "end_lineno", node.lineno) or node.lineno, len(self.lines))
+        return " ".join(p.strip() for p in self.lines[start:end])[:220]
+
+    def context_for(self, node):
+        start = max(node.lineno - 1, 0)
+        end = min(node.lineno + CONTEXT_LINES, len(self.lines))
+        return " ".join(p.strip() for p in self.lines[start:end])
+
+    def taint(self, node):
+        if node is None:
+            return None
+
+        line = getattr(node, "lineno", 0)
+
+        if isinstance(node, ast.Name):
+            return self.state.origin_for(node.id, line)
+
+        if isinstance(node, ast.Attribute):
+            if SOURCE_RE.search(self.unparse(node)):
+                return "request"
+            return self.taint(node.value)
+
+        if isinstance(node, ast.Subscript):
+            if SOURCE_RE.search(self.unparse(node.value)):
+                return "request"
+            return self.taint(node.value) or self.taint(node.slice)
+
+        if isinstance(node, ast.Call):
+            dotted = self.unparse(node.func)
+            if dotted in PY_SANITIZER_CALLS:
+                return None
+            if dotted in PY_SOURCE_CALLS or SOURCE_RE.search(dotted + "("):
+                return "request"
+            origin = self.taint(node.func) if isinstance(node.func, ast.Attribute) else None
+            if origin:
+                return origin
+            for arg in node.args:
+                origin = self.taint(arg)
+                if origin:
+                    return origin
+            for kw in node.keywords:
+                origin = self.taint(kw.value)
+                if origin:
+                    return origin
+            return None
+
+        if isinstance(node, ast.BinOp):
+            return self.taint(node.left) or self.taint(node.right)
+
+        if isinstance(node, ast.JoinedStr):
+            for value in node.values:
+                origin = self.taint(value)
+                if origin:
+                    return origin
+            return None
+
+        if isinstance(node, ast.FormattedValue):
+            return self.taint(node.value)
+
+        if isinstance(node, ast.Starred):
+            return self.taint(node.value)
+
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            for element in node.elts:
+                origin = self.taint(element)
+                if origin:
+                    return origin
+            return None
+
+        if isinstance(node, ast.Dict):
+            for value in node.values:
+                origin = self.taint(value)
+                if origin:
+                    return origin
+            return None
+
+        if isinstance(node, ast.IfExp):
+            return self.taint(node.body) or self.taint(node.orelse)
+
+        if isinstance(node, ast.BoolOp):
+            for value in node.values:
+                origin = self.taint(value)
+                if origin:
+                    return origin
+            return None
+
+        return None
 
     def scan_call(self, node):
         dotted = self.unparse(node.func)
@@ -920,28 +692,30 @@ class PythonAstEngine:
             if not item.get("ast_only"):
                 continue
 
-            match = item["_sink"].search(dotted)
-            if not match:
+            text = self.unparse(node) if item["id"] == "debug" else dotted + "("
+            if not item["_sink"].search(text):
                 continue
 
             if item["_requires"] and not item["_requires"].search(self.source):
                 continue
-
-            if item["_skip_if"]:
-                context = self.context_for(node)
-                if item["_skip_if"].search(context):
-                    continue
-
-            target = node
-            if item.get("first_arg") and node.args:
-                target = node.args[0]
-
-            origin = self.is_tainted_expression(target)
+            if item["_skip_if"] and item["_skip_if"].search(self.context_for(node)):
+                continue
 
             props = item
             confidence = item["confidence"]
 
             if item["needs_taint"]:
+                if item.get("first_arg"):
+                    targets = node.args[:1]
+                else:
+                    targets = list(node.args) + [kw.value for kw in node.keywords]
+
+                origin = None
+                for target in targets:
+                    origin = self.taint(target)
+                    if origin:
+                        break
+
                 if origin is None:
                     fallback = item.get("untainted")
                     if not fallback:
@@ -951,95 +725,77 @@ class PythonAstEngine:
                 else:
                     confidence = "High" if origin == "request" else "Medium"
 
-            self.findings.append(
-                Finding(
-                    file=self.file_path,
-                    line=node.lineno,
-                    code=self.source_position(node),
-                    name=props["name"],
-                    family=item["id"],
-                    severity=props["severity"],
-                    score=props["score"],
-                    cwe=item["cwe"],
-                    fix=item["fix"],
-                    verify=item["verify"],
-                    confidence=confidence,
-                    group=bool(item.get("group")),
-                    engine="python-ast",
-                )
-            )
+            self.findings.append(Finding(
+                file=self.file_path, line=node.lineno, code=self.line_text(node),
+                name=props["name"], family=item["id"], severity=props["severity"],
+                score=props["score"], cwe=item["cwe"], fix=item["fix"],
+                verify=item["verify"], confidence=confidence,
+                group=bool(item.get("group")), engine="python-ast",
+            ))
 
-    def context_for(self, node, span=CONTEXT_LINES):
-        start = max(node.lineno - 1, 0)
-        end = min(node.lineno + span, len(self.lines))
-        return " ".join(part.strip() for part in self.lines[start:end])
+    def assign_target(self, target, origin, line):
+        if isinstance(target, ast.Name):
+            if origin:
+                self.state.set(target.id, line, origin)
+            else:
+                self.state.clear_name(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                self.assign_target(element, origin, line)
+        elif isinstance(target, ast.Starred):
+            self.assign_target(target.value, origin, line)
 
     def handle_assign(self, node):
-        origin = self.is_tainted_expression(node.value)
+        origin = self.taint(node.value)
+        for target in node.targets:
+            self.assign_target(target, origin, node.lineno)
 
-        targets = []
-        if isinstance(node.targets[0], ast.Tuple):
-            targets.extend(node.targets[0].elts)
-        else:
-            targets.extend(node.targets)
-
-        for target in targets:
-            if isinstance(target, ast.Name):
-                if origin:
-                    self.state.set(target.id, node.lineno, origin)
-                else:
-                    self.state.clear_name(target.id)
+    def handle_ann_assign(self, node):
+        if node.value is not None:
+            self.assign_target(node.target, self.taint(node.value), node.lineno)
 
     def handle_aug_assign(self, node):
-        origin = self.is_tainted_expression(node.value)
-
+        origin = self.taint(node.value)
         if isinstance(node.target, ast.Name) and origin:
             self.state.set(node.target.id, node.lineno, origin)
 
     def handle_with(self, node):
         for item in node.items:
-            origin = self.is_tainted_expression(item.context_expr)
-            if origin and item.optional_vars and isinstance(item.optional_vars, ast.Name):
-                self.state.set(item.optional_vars.id, node.lineno, origin)
+            origin = self.taint(item.context_expr)
+            if item.optional_vars is not None:
+                self.assign_target(item.optional_vars, origin, node.lineno)
+
+    def handle_for(self, node):
+        self.assign_target(node.target, self.taint(node.iter), node.lineno)
 
     def handle_function(self, node):
-        previous_state = TaintState()
-        previous_state.variables = dict(self.state.variables)
-
+        saved = dict(self.state.variables)
         self.state.clear()
+        self.walk(node)
+        self.state.variables = saved
 
-        for argument in node.args.args + node.args.kwonlyargs:
-            self.state.set(argument.arg, node.lineno, None)
-
-        if node.args.vararg:
-            self.state.set(node.args.vararg.arg, node.lineno, None)
-
-        if node.args.kwarg:
-            self.state.set(node.args.kwarg.arg, node.lineno, None)
-
-        self.walk(node, scope_depth=1)
-
-        self.state = previous_state
-
-    def walk(self, node, scope_depth=0):
+    def walk(self, node):
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self.handle_function(child)
                 continue
 
             if isinstance(child, ast.Assign):
+                for sub in ast.walk(child.value):
+                    pass
                 self.handle_assign(child)
-
+            elif isinstance(child, ast.AnnAssign):
+                self.handle_ann_assign(child)
             elif isinstance(child, ast.AugAssign):
                 self.handle_aug_assign(child)
-
-            elif isinstance(child, ast.withitem):
-                pass
-
+            elif isinstance(child, (ast.With, ast.AsyncWith)):
+                self.handle_with(child)
+            elif isinstance(child, (ast.For, ast.AsyncFor)):
+                self.handle_for(child)
             elif isinstance(child, ast.Call):
                 self.scan_call(child)
 
-            self.walk(child, scope_depth)
+            self.walk(child)
 
 
 # ---------------------------------------------------------------------------
@@ -1048,10 +804,8 @@ class PythonAstEngine:
 
 def detect_language(relative_path):
     name = os.path.basename(relative_path).lower()
-
     if name.startswith(".env"):
         return "cfg"
-
     return LANG_BY_EXT.get(os.path.splitext(name)[1])
 
 
@@ -1061,40 +815,36 @@ def should_skip(relative_path):
 
     if name in SKIP_NAMES:
         return True
-
     if any(part in name for part in SKIP_NAME_PARTS):
         return True
-
     if any(lowered.startswith(prefix) for prefix in SKIP_PATH_PREFIXES):
         return True
-
-    directories = lowered.split("/")[:-1]
-    return any(directory in SKIP_DIRS for directory in directories)
+    return any(d in SKIP_DIRS for d in lowered.split("/")[:-1])
 
 
 def is_comment(line):
-    stripped = line.strip()
-    return stripped.startswith(("//", "#", "*", "/*", "<!--"))
+    return line.strip().startswith(("//", "#", "*", "/*", "<!--"))
 
 
 def build_context(lines, index, start_column, span=CONTEXT_LINES):
     parts = [lines[index][start_column:]]
-
     if not lines[index].rstrip().endswith(";"):
         for offset in range(index + 1, min(index + span, len(lines))):
             parts.append(lines[offset])
             if lines[offset].rstrip().endswith(";"):
                 break
-
     return " ".join(part.strip() for part in parts)
 
 
-def scan_regex(rel, content, language):
+def scan_regex(rel, content, language, skip_ast_only=False):
     lines = content.splitlines()
     rules = RULES_BY_LANG.get(language, [])
 
+    if skip_ast_only:
+        rules = [r for r in rules if not r.get("ast_only")]
+
     if "/frontend/" in "/" + rel or rel.endswith((".component.ts", ".service.ts")):
-        rules = [item for item in rules if item["id"] != "secret"]
+        rules = [r for r in rules if r["id"] != "secret"]
 
     if not rules:
         return []
@@ -1114,11 +864,7 @@ def scan_regex(rel, content, language):
         if reset and reset.match(raw):
             state.clear()
 
-        expired = [
-            name for name, (seen, _) in state.variables.items()
-            if line - seen > SCOPE_WINDOW
-        ]
-        for name in expired:
+        for name in [n for n, (seen, _) in state.variables.items() if line - seen > SCOPE_WINDOW]:
             state.clear_name(name)
 
         if language == "js":
@@ -1133,17 +879,13 @@ def scan_regex(rel, content, language):
 
             if item["_requires"]:
                 if cache_key not in requires_cache:
-                    requires_cache[cache_key] = bool(
-                        item["_requires"].search(content)
-                    )
+                    requires_cache[cache_key] = bool(item["_requires"].search(content))
                 if not requires_cache[cache_key]:
                     continue
 
             if item["_unless_file"]:
                 if item["id"] not in unless_cache:
-                    unless_cache[item["id"]] = bool(
-                        item["_unless_file"].search(content)
-                    )
+                    unless_cache[item["id"]] = bool(item["_unless_file"].search(content))
                 if unless_cache[item["id"]]:
                     continue
 
@@ -1154,7 +896,6 @@ def scan_regex(rel, content, language):
 
             if item["_extra"] and not item["_extra"].search(context):
                 continue
-
             if item["_skip_if"] and item["_skip_if"].search(context):
                 continue
 
@@ -1170,55 +911,51 @@ def scan_regex(rel, content, language):
                     fallback = item.get("untainted")
                     if not fallback:
                         continue
-
                     props = {**item, **fallback}
                     confidence = "Low"
                 else:
                     confidence = "High" if origin == "request" else "Medium"
 
-            findings.append(
-                Finding(
-                    file=rel,
-                    line=line,
-                    code=raw.strip()[:220],
-                    name=props["name"],
-                    family=item["id"],
-                    severity=props["severity"],
-                    score=props["score"],
-                    cwe=item["cwe"],
-                    fix=item["fix"],
-                    verify=item["verify"],
-                    confidence=confidence,
-                    group=bool(item.get("group")),
-                    engine="regex",
-                )
-            )
+            findings.append(Finding(
+                file=rel, line=line, code=raw.strip()[:220],
+                name=props["name"], family=item["id"], severity=props["severity"],
+                score=props["score"], cwe=item["cwe"], fix=item["fix"],
+                verify=item["verify"], confidence=confidence,
+                group=bool(item.get("group")), engine="regex",
+            ))
 
         if language != "py":
             update_regex_state(state, lines, index)
+        else:
+            update_py_regex_state(state, lines, index)
 
     return findings
 
 
+def update_py_regex_state(state, lines, index):
+    assignment = ASSIGN_RE.match(lines[index])
+    if not assignment:
+        return
+    name, operator, rhs = assignment.groups()
+    origin = rhs_origin(rhs, state, index + 1)
+    if origin:
+        state.set(name, index + 1, origin)
+    elif operator != "+=":
+        state.clear_name(name)
+
+
 def scan_content(rel, content, language):
     if language == "py":
+        engine = PythonAstEngine(content, rel)
         try:
-            ast_engine = PythonAstEngine(content, rel)
-            ast_findings = ast_engine.analyze()
-        except Exception:
+            ast_findings = engine.analyze()
+        except Exception as error:
+            print(f"[!] AST analysis failed for {rel}: {error}", file=sys.stderr)
             ast_findings = []
+            engine.parsed = False
 
-        regex_findings = scan_regex(rel, content, language)
-        combined = ast_findings + regex_findings
-
-        # Prefer AST findings when both engines report the same issue.
-        best = {}
-        for finding in combined:
-            key = (finding.file, finding.line, finding.family)
-            if key not in best or finding.engine == "python-ast":
-                best[key] = finding
-
-        return list(best.values())
+        regex_findings = scan_regex(rel, content, language, skip_ast_only=engine.parsed)
+        return ast_findings + regex_findings
 
     return scan_regex(rel, content, language)
 
@@ -1228,10 +965,7 @@ def scan_folder(root):
     total = 0
 
     for directory, subdirectories, filenames in os.walk(root):
-        subdirectories[:] = [
-            name for name in subdirectories
-            if name.lower() not in SKIP_DIRS
-        ]
+        subdirectories[:] = [d for d in subdirectories if d.lower() not in SKIP_DIRS]
 
         for filename in filenames:
             if total >= MAX_FILES_SCANNED:
@@ -1247,10 +981,8 @@ def scan_folder(root):
             try:
                 if os.path.getsize(full_path) > MAX_FILE_BYTES:
                     continue
-
                 with open(full_path, "r", encoding="utf-8", errors="ignore") as handle:
                     content = handle.read()
-
             except OSError as error:
                 print(f"[!] Could not read {rel}: {error}", file=sys.stderr)
                 continue
@@ -1267,21 +999,15 @@ def scan_folder(root):
 
 def deduplicate(findings):
     best = {}
-
     for finding in findings:
         key = (finding.file, finding.line, finding.family)
-
-        if key not in best:
+        existing = best.get(key)
+        if existing is None:
             best[key] = finding
-            continue
-
-        existing = best[key]
-
-        if finding.engine == "python-ast" and existing.engine != "python-ast":
+        elif finding.engine == "python-ast" and existing.engine != "python-ast":
             best[key] = finding
-        elif finding.score > existing.score:
+        elif finding.score > existing.score and existing.engine != "python-ast":
             best[key] = finding
-
     return list(best.values())
 
 
@@ -1295,39 +1021,27 @@ def group_findings(findings):
         else:
             output.append(finding)
 
-    for _, items in groups.items():
+    for items in groups.values():
         items.sort(key=lambda item: item.line)
-
-        first = dict(items[0])
         lines = ", ".join(str(item.line) for item in items[:12])
         suffix = " ..." if len(items) > 12 else ""
 
-        first["name"] = f"{first['name']} ({len(items)} routes grouped)"
-        first["code"] = (
-            f"{len(items)} state-changing routes without CSRF middleware. "
-            f"Lines: {lines}{suffix}"
-        )
-
-        output.append(Finding(**first))
+        output.append(replace(
+            items[0],
+            name=f"{items[0].name} ({len(items)} routes grouped)",
+            code=(f"{len(items)} state-changing routes without CSRF middleware. "
+                  f"Lines: {lines}{suffix}"),
+        ))
 
     return output
 
 
 def calculate_risk(findings):
-    values = sorted(
-        (
-            finding.score * CONF_WEIGHT[finding.confidence]
-            for finding in findings
-        ),
-        reverse=True,
-    )
-
+    values = sorted((f.score * CONF_WEIGHT[f.confidence] for f in findings), reverse=True)
     risk = 0.0
-
     for index, value in enumerate(values):
         multiplier = 1.0 if index == 0 else 0.12
         risk += (10.0 - risk) * (value / 10.0) * multiplier
-
     return round(min(risk, 10.0), 1)
 
 
@@ -1345,28 +1059,16 @@ def evaluate(findings, truth_path):
     with open(truth_path, "r", encoding="utf-8") as handle:
         truth = json.load(handle)
 
-    hits = []
-    misses = []
-
+    hits, misses = [], []
     for expected in truth:
         matched = any(
-            finding.file.endswith(expected["file"])
-            and (
-                not expected.get("cwe")
-                or finding.cwe == expected["cwe"]
-            )
-            for finding in findings
+            f.file.endswith(expected["file"]) and (not expected.get("cwe") or f.cwe == expected["cwe"])
+            for f in findings
         )
-
-        if matched:
-            hits.append(expected)
-        else:
-            misses.append(expected)
+        (hits if matched else misses).append(expected)
 
     total = len(hits) + len(misses)
-    recall = len(hits) / total if total else 0.0
-
-    return recall, hits, misses
+    return (len(hits) / total if total else 0.0), hits, misses
 
 
 # ---------------------------------------------------------------------------
@@ -1374,36 +1076,31 @@ def evaluate(findings, truth_path):
 # ---------------------------------------------------------------------------
 
 def validate_github_url(url):
-    parsed = urlparse(url)
+    parsed = urlparse(url.strip())
 
     if parsed.scheme != "https":
         raise ValueError("Only HTTPS GitHub URLs are supported.")
-
-    host = parsed.netloc.lower()
-    if host not in {"github.com", "www.github.com"}:
+    if parsed.netloc.lower() not in {"github.com", "www.github.com"}:
         raise ValueError("Only github.com repository URLs are supported.")
 
-    parts = [part for part in parsed.path.split("/") if part]
-
+    parts = [p for p in parsed.path.split("/") if p]
     if len(parts) < 2:
         raise ValueError("Expected a URL like https://github.com/<owner>/<repo>")
 
-    owner = parts[0]
-    repo = parts[1]
-
+    owner, repo = parts[0], parts[1]
     if repo.endswith(".git"):
         repo = repo[:-4]
 
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner):
         raise ValueError("Invalid GitHub owner name.")
-
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", repo):
         raise ValueError("Invalid GitHub repository name.")
 
     reference = "HEAD"
-
     if len(parts) >= 4 and parts[2] == "tree":
         reference = parts[3]
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", reference) or ".." in reference:
+            raise ValueError("Invalid branch or tag name.")
 
     return owner, repo, reference
 
@@ -1413,41 +1110,26 @@ def download_repo(url, destination):
         raise RuntimeError("Install requests first: pip install requests")
 
     owner, repo, reference = validate_github_url(url)
-
-    archive_url = (
-        f"https://github.com/{owner}/{repo}/archive/{reference}.zip"
-    )
-
+    archive_url = f"https://github.com/{owner}/{repo}/archive/{reference}.zip"
     print(f"[*] Downloading {archive_url}")
 
     response = requests.get(
-        archive_url,
-        timeout=(10, 60),
-        stream=True,
-        allow_redirects=True,
+        archive_url, timeout=(10, 60), stream=True, allow_redirects=True,
         headers={"User-Agent": "ChainHawk-Scanner"},
     )
 
     if response.status_code != 200:
-        raise RuntimeError(
-            f"Download failed with HTTP {response.status_code}. "
-            "Is the repository public?"
-        )
+        raise RuntimeError(f"Download failed with HTTP {response.status_code}. Is the repository public?")
 
     buffer = io.BytesIO()
     downloaded = 0
-
     for chunk in response.iter_content(chunk_size=256 * 1024):
         if not chunk:
             continue
-
         downloaded += len(chunk)
-
         if downloaded > MAX_ZIP_BYTES:
             raise RuntimeError("Repository archive exceeds the 300 MB limit.")
-
         buffer.write(chunk)
-
     buffer.seek(0)
 
     base = os.path.realpath(destination)
@@ -1457,36 +1139,19 @@ def download_repo(url, destination):
 
         if len(entries) > MAX_ARCHIVE_ENTRIES:
             raise RuntimeError("Archive contains too many files.")
-
-        uncompressed = sum(entry.file_size for entry in entries)
-
-        if uncompressed > MAX_UNCOMPRESSED_BYTES:
-            raise RuntimeError(
-                "Uncompressed archive contents exceed the allowed limit."
-            )
+        if sum(e.file_size for e in entries) > MAX_UNCOMPRESSED_BYTES:
+            raise RuntimeError("Uncompressed archive contents exceed the allowed limit.")
 
         for entry in entries:
-            target = os.path.realpath(
-                os.path.join(base, entry.filename)
-            )
-
-            if not (
-                target == base
-                or target.startswith(base + os.sep)
-            ):
-                raise RuntimeError(
-                    f"Unsafe archive path detected: {entry.filename}"
-                )
+            target = os.path.realpath(os.path.join(base, entry.filename))
+            if not (target == base or target.startswith(base + os.sep)):
+                raise RuntimeError(f"Unsafe archive path detected: {entry.filename}")
 
         archive.extractall(base)
 
-    entries_on_disk = os.listdir(base)
-
-    if len(entries_on_disk) == 1 and os.path.isdir(
-        os.path.join(base, entries_on_disk[0])
-    ):
-        return os.path.join(base, entries_on_disk[0])
-
+    on_disk = os.listdir(base)
+    if len(on_disk) == 1 and os.path.isdir(os.path.join(base, on_disk[0])):
+        return os.path.join(base, on_disk[0])
     return base
 
 
@@ -1494,12 +1159,7 @@ def download_repo(url, destination):
 # HTML report
 # ---------------------------------------------------------------------------
 
-SEV_COLOR = {
-    "Critical": "#ff2d55",
-    "High": "#ff9500",
-    "Medium": "#ffcc00",
-    "Low": "#34c759",
-}
+SEV_COLOR = {"Critical": "#ff2d55", "High": "#ff9500", "Medium": "#ffcc00", "Low": "#34c759"}
 
 CSS = """
 body{font-family:Arial,sans-serif;background:#0a0a0f;color:#fff;padding:20px;max-width:1100px;margin:auto}
@@ -1518,40 +1178,31 @@ summary{cursor:pointer;color:#ffd60a}
 
 
 def generate_html(findings, total, risk, target):
-    escape = html.escape
-    counts = Counter(finding.severity for finding in findings)
-
-    maximum = max(
-        [counts.get(severity, 0) for severity in SEV_COLOR] + [1]
-    )
+    esc = html.escape
+    counts = Counter(f.severity for f in findings)
+    maximum = max([counts.get(s, 0) for s in SEV_COLOR] + [1])
 
     bars = "".join(
-        f"<b>{escape(severity)} ({counts.get(severity, 0)})</b>"
-        f"<div class='bar' style='width:{int(counts.get(severity, 0) / maximum * 100)}%;"
-        f"background:{color}'>{counts.get(severity, 0)}</div>"
-        for severity, color in SEV_COLOR.items()
+        f"<b>{esc(s)} ({counts.get(s, 0)})</b>"
+        f"<div class='bar' style='width:{int(counts.get(s, 0) / maximum * 100)}%;"
+        f"background:{c}'>{counts.get(s, 0)}</div>"
+        for s, c in SEV_COLOR.items()
     )
 
-    ordered = sorted(
-        findings,
-        key=lambda finding: finding.score * CONF_WEIGHT[finding.confidence],
-        reverse=True,
-    )
+    ordered = sorted(findings, key=lambda f: f.score * CONF_WEIGHT[f.confidence], reverse=True)
 
     cards = []
-
-    for finding in ordered:
+    for f in ordered:
         cards.append(
-            f"<div class='card' style='border-left:5px solid {SEV_COLOR[finding.severity]}'>"
-            f"<b>[{escape(finding.severity)} {finding.score}] {escape(finding.name)}</b>"
-            f"<span class='badge'>{escape(finding.cwe)}</span>"
-            f"<span class='badge'>Confidence: {escape(finding.confidence)}</span>"
-            f"<span class='badge'>Engine: {escape(finding.engine)}</span><br>"
-            f"<code>{escape(finding.file)}:{finding.line}</code>"
-            f"<pre>{escape(finding.code)}</pre>"
-            f"<p>Fix: {escape(finding.fix)}</p>"
-            f"<details><summary>How to verify</summary>"
-            f"<p>{escape(finding.verify)}</p>"
+            f"<div class='card' style='border-left:5px solid {SEV_COLOR[f.severity]}'>"
+            f"<b>[{esc(f.severity)} {f.score}] {esc(f.name)}</b>"
+            f"<span class='badge'>{esc(f.cwe)}</span>"
+            f"<span class='badge'>Confidence: {esc(f.confidence)}</span>"
+            f"<span class='badge'>Engine: {esc(f.engine)}</span><br>"
+            f"<code>{esc(f.file)}:{f.line}</code>"
+            f"<pre>{esc(f.code)}</pre>"
+            f"<p>Fix: {esc(f.fix)}</p>"
+            f"<details><summary>How to verify</summary><p>{esc(f.verify)}</p>"
             f"<p class='note'>Only test systems you own or are authorized to test.</p>"
             f"</details></div>"
         )
@@ -1560,23 +1211,16 @@ def generate_html(findings, total, risk, target):
 
     return (
         "<!doctype html><html><head><meta charset='utf-8'>"
-        "<meta http-equiv='Content-Security-Policy' "
-        "content=\"default-src 'none'; style-src 'unsafe-inline'\">"
-        f"<title>ChainHawk v{VERSION} Report</title>"
-        f"<style>{CSS}</style></head><body>"
+        "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">"
+        f"<title>ChainHawk v{VERSION} Report</title><style>{CSS}</style></head><body>"
         f"<h1>ChainHawk v{VERSION}</h1>"
-        f"<h2>Target: {escape(target)} | Files: {total} | "
-        f"Findings: {len(findings)} | Risk: {risk}/10 "
-        f"({risk_label(risk)})</h2>"
-        f"<div class='box'><h3>Dashboard</h3>"
-        f"<p>Risk meter: {risk}/10</p>"
-        f"<div class='meter'><div class='fill' style='width:{risk * 10}%'></div></div><br>"
-        f"{bars}"
-        "<p class='note'>Static pattern and taint analysis. "
-        "High confidence means request data reaches the sink. "
-        "Medium confidence means database-sourced data or contextual pattern. "
-        "Low confidence means pattern-only. "
-        "Absence of findings does not mean the code is secure.</p></div>"
+        f"<h2>Target: {esc(target)} | Files: {total} | Findings: {len(findings)} | "
+        f"Risk: {risk}/10 ({risk_label(risk)})</h2>"
+        f"<div class='box'><h3>Dashboard</h3><p>Risk meter: {risk}/10</p>"
+        f"<div class='meter'><div class='fill' style='width:{risk * 10}%'></div></div><br>{bars}"
+        "<p class='note'>Static pattern and taint analysis. High confidence means request data "
+        "reaches the sink. Medium means database-sourced data or contextual pattern. Low means "
+        "pattern-only. Absence of findings does not mean the code is secure.</p></div>"
         f"{body}</body></html>"
     )
 
@@ -1591,42 +1235,22 @@ def main():
     except Exception:
         pass
 
-    parser = argparse.ArgumentParser(
-        description="ChainHawk - taint-aware static scanner"
-    )
-
+    parser = argparse.ArgumentParser(description="ChainHawk - taint-aware static scanner")
     parser.add_argument("--url", help="Public GitHub repository URL")
     parser.add_argument("--path", help="Local folder to scan")
-    parser.add_argument(
-        "--out",
-        default="chainhawk_report.html",
-        help="HTML report path",
-    )
+    parser.add_argument("--out", default="chainhawk_report.html", help="HTML report path")
     parser.add_argument("--json", help="Write findings as JSON")
-    parser.add_argument(
-        "--truth",
-        help="Ground-truth JSON file for recall measurement",
-    )
-    parser.add_argument(
-        "--fail-on",
-        choices=["low", "medium", "high", "critical"],
-        help="Exit with code 1 if a finding at or above this severity exists",
-    )
-    parser.add_argument(
-        "--keep",
-        action="store_true",
-        help="Keep downloaded repository folder",
-    )
-
+    parser.add_argument("--truth", help="Ground-truth JSON file for recall measurement")
+    parser.add_argument("--fail-on", choices=["low", "medium", "high", "critical"],
+                        help="Exit with code 1 if a finding at or above this severity exists")
+    parser.add_argument("--keep", action="store_true", help="Keep downloaded repository folder")
     args = parser.parse_args()
 
     print(BANNER)
 
     url = args.url
-
     if not url and not args.path:
         url = input("GitHub repository URL: ").strip()
-
         if not url:
             print("A --url or --path is required.")
             return 2
@@ -1635,13 +1259,10 @@ def main():
 
     try:
         if args.path:
-            root = args.path
-            target = args.path
-
+            root = target = args.path
             if not os.path.isdir(root):
                 print(f"Folder not found: {root}")
                 return 2
-
         else:
             temporary_directory = tempfile.mkdtemp(prefix="chainhawk_")
             root = download_repo(url, temporary_directory)
@@ -1660,81 +1281,38 @@ def main():
 
     findings = group_findings(deduplicate(findings))
     risk = calculate_risk(findings)
+    counts = Counter(f.severity for f in findings)
 
-    counts = Counter(finding.severity for finding in findings)
+    print(f"\n[OK] Scan complete | Files: {total} | Findings: {len(findings)} | "
+          f"Risk: {risk}/10 ({risk_label(risk)})")
+    print("   " + " | ".join(f"{s}: {counts.get(s, 0)}" for s in ("Critical", "High", "Medium", "Low")))
 
-    print()
-    print(
-        f"[OK] Scan complete | Files: {total} | "
-        f"Findings: {len(findings)} | "
-        f"Risk: {risk}/10 ({risk_label(risk)})"
-    )
-
-    print(
-        "   "
-        + " | ".join(
-            f"{severity}: {counts.get(severity, 0)}"
-            for severity in ("Critical", "High", "Medium", "Low")
-        )
-    )
-
-    for finding in sorted(
-        findings,
-        key=lambda item: item.score * CONF_WEIGHT[item.confidence],
-        reverse=True,
-    )[:25]:
-        print(
-            f" [{finding.severity:<8} {finding.score:<4} "
-            f"{finding.confidence:<6}] "
-            f"{finding.name} - {finding.file}:{finding.line}"
-        )
+    top = sorted(findings, key=lambda f: f.score * CONF_WEIGHT[f.confidence], reverse=True)[:25]
+    for f in top:
+        print(f" [{f.severity:<8} {f.score:<4} {f.confidence:<6}] {f.name} - {f.file}:{f.line}")
 
     if args.truth:
         if not os.path.isfile(args.truth):
             print(f"\n[!] Ground-truth file not found: {args.truth}")
         else:
             recall, hits, misses = evaluate(findings, args.truth)
-
-            print(
-                f"\nRecall versus ground truth: "
-                f"{len(hits)}/{len(hits) + len(misses)} = {recall:.0%}"
-            )
-
+            print(f"\nRecall vs ground truth: {len(hits)}/{len(hits) + len(misses)} = {recall:.0%}")
             for missed in misses:
-                cwe = missed.get("cwe", "")
-                print(f"   MISSED: {missed['file']} {cwe}")
+                print(f"   MISSED: {missed['file']} {missed.get('cwe', '')}")
 
     with open(args.out, "w", encoding="utf-8") as handle:
-        handle.write(
-            generate_html(findings, total, risk, target)
-        )
-
+        handle.write(generate_html(findings, total, risk, target))
     print(f"\nReport: {args.out}")
 
     if args.json:
-        serialized = [finding.__dict__ for finding in findings]
-
         with open(args.json, "w", encoding="utf-8") as handle:
-            json.dump(
-                {
-                    "target": target,
-                    "files": total,
-                    "risk": risk,
-                    "findings": serialized,
-                },
-                handle,
-                indent=2,
-            )
-
+            json.dump({"target": target, "files": total, "risk": risk,
+                       "findings": [asdict(f) for f in findings]}, handle, indent=2)
         print(f"JSON: {args.json}")
 
     if args.fail_on:
         threshold = SEV_RANK[args.fail_on.capitalize()]
-
-        if any(
-            SEV_RANK[finding.severity] >= threshold
-            for finding in findings
-        ):
+        if any(SEV_RANK[f.severity] >= threshold for f in findings):
             return 1
 
     return 0
