@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ChainHawk v6.2 - Taint-aware static scanner with cross-file chain analysis.
+ChainHawk v6.3 - Taint-aware static scanner with cross-file chain analysis.
 
 Usage:
     python3 chainhawk.py --url https://github.com/owner/repo
@@ -37,7 +37,7 @@ try:
 except ImportError:
     requests = None
 
-VERSION = "6.2"
+VERSION = "6.3"
 
 if os.name == "nt":
     os.system("")  # enables ANSI escape sequences on Windows 10+ terminals
@@ -135,6 +135,34 @@ DUMMY_WORDS = ("testing", "dummy", "example", "sample", "placeholder", "your_", 
                "xxx", "test123", "changeme_example", "lorem")
 IDENT = r"[A-Za-z_$][\w$]*"
 VALIDATOR_RE = re.compile(r"(?i)valid|sanitiz|escape|clean|filter|check|verify")
+
+
+def is_frontend(rel):
+    low = "/" + rel.lower()
+    return "/frontend/" in low or low.endswith((".component.ts", ".service.ts", ".component.js", ".directive.ts", ".pipe.ts"))
+
+
+def blank_block_comments(content):
+    """Blank out /* ... */ comment blocks that start a line, keeping line numbers intact."""
+    out, inside = [], False
+    for line in content.split("\n"):
+        stripped = line.strip()
+        if inside:
+            if "*/" in line:
+                inside = False
+                out.append(line.split("*/", 1)[1])
+            else:
+                out.append("")
+            continue
+        if stripped.startswith("/*"):
+            if "*/" in stripped[2:]:
+                out.append(stripped.split("*/", 1)[1])
+            else:
+                inside = True
+                out.append("")
+            continue
+        out.append(line)
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +277,7 @@ RULES = [
     rule(id="nosqli", name="NoSQL Operator Injection", langs=("js",),
          sink=r"\.(?:find|findOne|findOneAndUpdate|updateOne|updateMany|update|deleteOne|deleteMany|remove)\s*\(",
          requires=r"(?i)mongo|collection|marsdb|nedb", severity="High", score=7.5, cwe="CWE-943",
+         recv_skip=r"(?i)(?:cipher|decipher|hash|hmac|crypto|digest|sign|verify)\w*$",
          needs_taint=True, ctx_lines=6,
          fix="Cast query values to expected types and reject object inputs before querying.",
          verify="Send an object such as {\"$ne\": null} in a test environment and inspect the resulting filter."),
@@ -352,7 +381,7 @@ RULES = [
 
 for _item in RULES:
     _item["_sink"] = re.compile(_item["sink"], _item["flags"])
-    for _key in ("requires", "extra", "skip_if", "unless_file"):
+    for _key in ("requires", "extra", "skip_if", "unless_file", "recv_skip"):
         _item["_" + _key] = re.compile(_item[_key]) if _item.get(_key) else None
 
 RULES_BY_LANG = defaultdict(list)
@@ -385,6 +414,8 @@ ASSIGN_RE = re.compile(
     r"(?::\s*[\w<>\[\],.| ]+?)?\s*(\+?=)(?![=>])\s*(.*)$"
 )
 DESTRUCT_RE = re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s*\{([^}]*)\}\s*=\s*(.*)$")
+DESTRUCT_START_RE = re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s*\{([^}]*)$")
+DESTRUCT_END_RE = re.compile(r"^\s*([^}]*)\}\s*(?::[^=]+)?=\s*(.*)$")
 HANDLER_PARAM_RE = re.compile(r"\(\s*\{\s*([^}]*?)\s*\}\s*:\s*Request\b")
 REQUEST_PART_NAMES = {"query", "body", "params", "headers", "cookies"}
 RESET_RE = {
@@ -434,6 +465,17 @@ def seed_from_params(raw, line, state):
             state.set(name, line, "request")
 
 
+def apply_destructuring(body, rhs, state, line, use_sources):
+    origin = rhs_origin(rhs, state, line, use_sources)
+    for part in body.split(","):
+        name = part.split(":")[-1].split("=")[0].strip().lstrip(".")
+        if re.fullmatch(IDENT, name or ""):
+            if origin:
+                state.set(name, line, origin)
+            else:
+                state.clear_name(name)
+
+
 def update_regex_state(state, lines, index, use_sources=True):
     raw = lines[index]
     line = index + 1
@@ -441,14 +483,20 @@ def update_regex_state(state, lines, index, use_sources=True):
 
     destruct = DESTRUCT_RE.match(raw)
     if destruct:
-        origin = rhs_origin(destruct.group(2) or nxt, state, line, use_sources)
-        for part in destruct.group(1).split(","):
-            name = part.split(":")[-1].split("=")[0].strip().lstrip(".")
-            if re.fullmatch(IDENT, name or ""):
-                if origin:
-                    state.set(name, line, origin)
-                else:
-                    state.clear_name(name)
+        apply_destructuring(destruct.group(1), destruct.group(2) or nxt, state, line, use_sources)
+        return
+
+    start = DESTRUCT_START_RE.match(raw)
+    if start:  # multi-line:  const {\n  a,\n  b\n} = req.query;
+        body = start.group(1)
+        for j in range(index + 1, min(index + 15, len(lines))):
+            end = DESTRUCT_END_RE.match(lines[j])
+            if end:
+                body += " " + end.group(1)
+                rhs = end.group(2) or (lines[j + 1] if j + 1 < len(lines) else "")
+                apply_destructuring(body.replace("\n", " "), rhs, state, line, use_sources)
+                return
+            body += " " + lines[j]
         return
 
     assignment = ASSIGN_RE.match(raw)
@@ -711,6 +759,8 @@ def sink_matches(item, raw, lines, index, content, cache):
     match = item["_sink"].search(raw)
     if not match:
         return None, None
+    if item["_recv_skip"] and item["_recv_skip"].search(raw[:match.start()].rstrip()):
+        return None, None
     if item["_requires"]:
         key = ("req", item["id"], item["name"])
         if key not in cache:
@@ -738,7 +788,7 @@ def scan_regex(rel, content, language, skip_ast_only=False):
     rules = RULES_BY_LANG.get(language, [])
     if skip_ast_only:
         rules = [r for r in rules if not r.get("ast_only")]
-    if "/frontend/" in "/" + rel or rel.endswith((".component.ts", ".service.ts")):
+    if is_frontend(rel):
         rules = [r for r in rules if r["id"] != "secret"]
     if not rules:
         return []
@@ -797,12 +847,20 @@ def scan_content(rel, content, language):
 
 JS_NOT_FUNCS = {"if", "for", "while", "switch", "catch", "function", "return", "else", "do",
                 "try", "with", "super", "new", "typeof", "await", "import", "constructor"}
+_DECL = r"^\s*(?:export\s+)?(?:const|let|var)\s+(" + IDENT + r")\s*(?::[^=]+)?="
+_MEMBER = (r"^\s*(?:this|exports|module\.exports|" + IDENT + r"(?:\." + IDENT + r")*)\.(" + IDENT + r")\s*=\s*")
+# (compiled pattern, group 2 is a single bare parameter)
 JS_FUNC_PATTERNS = [
-    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(" + IDENT + r")\s*\(([^)]*)\)"),
-    re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+(" + IDENT + r")\s*(?::[^=]+)?=\s*(?:async\s+)?\(([^)]*)\)[^=]*=>"),
-    re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+(" + IDENT + r")\s*(?::[^=]+)?=\s*(?:async\s+)?function\s*\*?\s*\w*\s*\(([^)]*)\)"),
-    re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+(" + IDENT + r")\s*(?::[^=]+)?=\s*(?:async\s+)?(" + IDENT + r")\s*=>"),
-    re.compile(r"^\s+(?:(?:public|private|protected|static|async)\s+)*(" + IDENT + r")\s*\(([^)]*)\)\s*(?::\s*[^{]+)?\{\s*$"),
+    (re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(" + IDENT + r")\s*\(([^)]*)\)"), False),
+    (re.compile(_DECL + r"\s*(?:async\s+)?\(([^)]*)\)[^=]*=>"), False),
+    (re.compile(_DECL + r"\s*(?:async\s+)?function\s*\*?\s*\w*\s*\(([^)]*)\)"), False),
+    (re.compile(_DECL + r"\s*(?:async\s+)?(" + IDENT + r")\s*=>"), True),
+    (re.compile(r"^\s+(?:(?:public|private|protected|static|async)\s+)*(" + IDENT + r")\s*\(([^)]*)\)\s*(?::\s*[^{]+)?\{\s*$"), False),
+    (re.compile(_MEMBER + r"(?:async\s+)?\(([^)]*)\)[^=]*=>"), False),
+    (re.compile(_MEMBER + r"(?:async\s+)?function\s*\*?\s*\w*\s*\(([^)]*)\)"), False),
+    (re.compile(_MEMBER + r"(?:async\s+)?(" + IDENT + r")\s*=>"), True),
+    (re.compile(r"^\s*(" + IDENT + r")\s*:\s*(?:async\s+)?function\s*\*?\s*\w*\s*\(([^)]*)\)"), False),
+    (re.compile(r"^\s*(" + IDENT + r")\s*:\s*(?:async\s+)?\(([^)]*)\)\s*=>"), False),
 ]
 JS_STRING_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`")
 
@@ -852,11 +910,11 @@ def extract_functions(rel, content, lang):
         for i, raw in enumerate(lines):
             if is_comment(raw):
                 continue
-            for pattern in JS_FUNC_PATTERNS:
+            for pattern, single in JS_FUNC_PATTERNS:
                 m = pattern.match(raw)
                 if not m or m.group(1) in JS_NOT_FUNCS:
                     continue
-                params = [m.group(2)] if pattern is JS_FUNC_PATTERNS[3] else js_params(m.group(2))
+                params = [m.group(2)] if single else js_params(m.group(2))
                 funcs.append({"file": rel, "name": m.group(1), "params": params, "start": i + 1,
                               "end": js_block_end(lines, i), "lang": "js"})
                 break
@@ -1084,7 +1142,7 @@ def analyze_chains(contents, functions, time_budget=90.0):
         lines = lines_cache[rel]
         covered = set()
         units = []
-        for f in by_file.get(rel, []):
+        for f in sorted(by_file.get(rel, []), key=lambda x: x["end"] - x["start"]):
             covered.update(range(f["start"], f["end"] + 1))
             units.append((f["name"], list(range(f["start"], f["end"] + 1))))
         units.append(("<module>", [n for n in range(1, len(lines) + 1) if n not in covered]))
@@ -1095,10 +1153,7 @@ def analyze_chains(contents, functions, time_budget=90.0):
             _, calls = analyze_unit(rel, lines, linenos, lang, [], text, None, True, callable_names, def_starts)
             for call in calls:
                 stats["request_data_passed_to_known_function"] += 1
-                callees = by_name.get(call["name"], [])
-                if not callees:
-                    continue
-                for callee in callees:
+                for callee in by_name.get(call["name"], []):
                     for j in tainted_param_indexes(call, callee):
                         path = summaries.get(callee["key"], {}).get(j)
                         if not path:
@@ -1114,7 +1169,14 @@ def analyze_chains(contents, functions, time_budget=90.0):
                             continue
                         seen.add(sig)
                         results.append((steps, path))
-    stats["chains_found"] = len(results)
+    stats["chain_paths_found"] = len(results)
+
+    # Group paths that end at the same sink into one finding.
+    grouped = {}
+    for steps, path in results:
+        key = (path["rule"]["id"], steps[-1]["file"], steps[-1]["line"])
+        grouped.setdefault(key, []).append((steps, path))
+    stats["chains_found"] = len(grouped)
 
     if debug_on():
         debug("---- chain engine diagnostics ----")
@@ -1123,32 +1185,38 @@ def analyze_chains(contents, functions, time_budget=90.0):
                     "params_forwarding_to_other_functions", "params_reaching_sink_via_chain",
                     "dangerous_functions", "dangerous_params_total",
                     "request_data_passed_to_known_function", "callee_param_not_dangerous",
-                    "same_file_flow_ignored", "chains_found", "time_budget_hit"):
+                    "same_file_flow_ignored", "chain_paths_found", "chains_found", "time_budget_hit"):
             debug(f"{key:<42} {stats.get(key, 0)}")
-        sample = [(v, k) for k, v in summaries.items()][:8]
-        for table, key in sample:
+        for key, table in list(summaries.items())[:8]:
             first = next(iter(table.values()))
             debug(f"dangerous function: {key} -> {first['rule']['name']}")
         if not summaries:
-            debug("No function has a parameter that reaches a sink. If this repo has helper functions "
-                  "with SQL/path/exec sinks, the function or sink patterns are not being matched.")
+            debug("No function has a parameter that reaches a sink.")
         elif stats["request_data_passed_to_known_function"] == 0:
             debug("Dangerous helpers exist, but no request data is passed into a uniquely named function.")
 
     findings = []
-    for steps, path in results:
+    for items in grouped.values():
+        items.sort(key=lambda it: -len(chain_files(it[0])))
+        steps, path = items[0]
         rule_item = path["rule"]
         files = chain_files(steps)
         validators = [s["func"] for s in steps[1:-1] if VALIDATOR_RE.search(s["func"])]
-        confidence = "Medium" if validators else "High"
+        all_validated = all(any(VALIDATOR_RE.search(s["func"]) for s in st[1:-1]) for st, _ in items)
+        confidence = "Medium" if all_validated else "High"
         note = ""
         if validators:
             note = (" | NOTE: passes through validator-like function(s) "
                     + ", ".join(validators) + " - verify they really validate.")
         route = " -> ".join(f"{s['file']}:{s['line']} {s['func']}()" for s in steps)
+        extra = ""
+        if len(items) > 1:
+            others = [f"{st[0]['file']}:{st[0]['line']} {st[0]['func']}()" for st, _ in items[1:7]]
+            extra = f" | {len(items) - 1} more entry point(s): " + "; ".join(others)
+        label = f" [{len(items)} entry points]" if len(items) > 1 else ""
         findings.append(Finding(
-            file=steps[-1]["file"], line=steps[-1]["line"], code=(route + note)[:600],
-            name=f"Cross-file Taint Chain ({len(files)} files): {rule_item['name']}",
+            file=steps[-1]["file"], line=steps[-1]["line"], code=(route + note + extra)[:900],
+            name=f"Cross-file Taint Chain ({len(files)} files): {rule_item['name']}{label}",
             family="chain:" + rule_item["id"], severity=rule_item["severity"],
             score=min(10.0, round(rule_item["score"] + 0.1 * (len(files) - 1), 1)),
             cwe=rule_item["cwe"], fix=rule_item["fix"], verify=rule_item["verify"],
@@ -1183,6 +1251,8 @@ def scan_file_task(task):
             return {"rel": rel, "skip": True}
         with open(full, "r", encoding="utf-8", errors="ignore") as handle:
             content = handle.read()
+        if lang == "js":
+            content = blank_block_comments(content)
         return {"rel": rel, "lang": lang, "findings": scan_content(rel, content, lang),
                 "funcs": extract_functions(rel, content, lang),
                 "content": content if lang in ("py", "js") else None}
@@ -1229,9 +1299,13 @@ def scan_folder(root, workers=20, chains=True, chain_time=90.0):
         if res.get("content") is not None:
             contents[res["rel"]] = res["content"]
 
-    if chains and functions:
-        stage(3, 3, f"Cross-file chain analysis ({len(functions)} functions)...")
-        chain_findings = analyze_chains(contents, functions, chain_time)
+    backend_funcs = [f for f in functions if not is_frontend(f["file"])]
+    backend_contents = {k: v for k, v in contents.items() if not is_frontend(k)}
+    if chains and backend_funcs:
+        skipped = len(functions) - len(backend_funcs)
+        note = f", {skipped} frontend functions excluded" if skipped else ""
+        stage(3, 3, f"Cross-file chain analysis ({len(backend_funcs)} functions{note})...")
+        chain_findings = analyze_chains(backend_contents, backend_funcs, chain_time)
         sinks = {(c.file, c.line, c.family.split(":", 1)[1]) for c in chain_findings}
         findings = [f for f in findings if not (f.confidence == "Low" and (f.file, f.line, f.family) in sinks)]
         findings.extend(chain_findings)
