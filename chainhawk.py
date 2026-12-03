@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-ChainHawk v6.1 - Taint-aware static scanner with cross-file chain analysis.
+ChainHawk v6.2 - Taint-aware static scanner with cross-file chain analysis.
 
 Usage:
     python3 chainhawk.py --url https://github.com/owner/repo
     python3 chainhawk.py --path ./local_repo --workers 20
     python3 chainhawk.py --path . --json results.json --graph chains.mmd --poc poc.md
     python3 chainhawk.py --path . --fail-on high
+    python3 chainhawk.py --path . --debug                 (chain engine diagnostics)
     python3 chainhawk.py --url https://github.com/owner/repo --create-issue   (needs GITHUB_TOKEN)
 
 Only scan code you own or are authorized to test.
@@ -36,7 +37,7 @@ try:
 except ImportError:
     requests = None
 
-VERSION = "6.1"
+VERSION = "6.2"
 
 if os.name == "nt":
     os.system("")  # enables ANSI escape sequences on Windows 10+ terminals
@@ -87,6 +88,15 @@ SEV_ANSI = {"Critical": 196, "High": 208, "Medium": 220, "Low": 46}
 
 def stage(number, total, message):
     print(paint(f"[{number}/{total}]", 51, bold=True) + " " + paint(message, 255))
+
+
+def debug_on():
+    return bool(os.environ.get("CHAINHAWK_DEBUG"))
+
+
+def debug(message):
+    if debug_on():
+        print(paint("[debug] ", 213, sys.stderr, bold=True) + message, file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -988,6 +998,12 @@ def analyze_chains(contents, functions, time_budget=90.0):
     def_starts = {(f["file"], f["start"]) for f in functions}
     lines_cache = {rel: text.splitlines() for rel, text in contents.items()}
     summaries, param_calls = {}, {}
+    stats = Counter()
+    stats["functions"] = len(functions)
+    stats["distinct_names"] = len(by_name)
+    stats["callable_names"] = len(callable_names)
+    stats["skipped_ambiguous_names"] = sum(1 for n, fs in by_name.items() if len(fs) > 3)
+    stats["functions_without_params"] = sum(1 for f in functions if not f["params"])
 
     def rules_for(lang):
         return [r for r in RULES_BY_LANG.get(lang, []) if r["needs_taint"]]
@@ -999,8 +1015,10 @@ def analyze_chains(contents, functions, time_budget=90.0):
             bar.update(n, f["file"])
         if time.monotonic() - started > time_budget:
             print("[!] Chain analysis time budget reached; results may be partial.", file=sys.stderr)
+            stats["time_budget_hit"] = 1
             break
         if len(f["params"]) > MAX_FUNC_PARAMS or f["end"] - f["start"] > MAX_FUNC_LINES:
+            stats["functions_too_big"] += 1
             continue
         lines = lines_cache.get(f["file"])
         if not lines:
@@ -1014,9 +1032,11 @@ def analyze_chains(contents, functions, time_budget=90.0):
                 summaries.setdefault(f["key"], {})[idx] = {
                     "rule": best["rule"], "code": best["code"],
                     "steps": [{"file": f["file"], "func": f["name"], "line": best["line"]}]}
+                stats["params_reaching_sink_directly"] += 1
             if calls:
                 param_calls[(f["key"], idx)] = (f, calls)
     bar.finish()
+    stats["params_forwarding_to_other_functions"] = len(param_calls)
 
     # Pass 2: propagate through callers (bounded depth).
     for _ in range(MAX_CHAIN_FILES):
@@ -1037,6 +1057,7 @@ def analyze_chains(contents, functions, time_budget=90.0):
                         if len(set(s["file"] for s in steps)) > MAX_CHAIN_FILES:
                             continue
                         summaries.setdefault(key, {})[idx] = {"rule": path["rule"], "code": path["code"], "steps": steps}
+                        stats["params_reaching_sink_via_chain"] += 1
                         changed = done = True
                         break
                     if done:
@@ -1045,6 +1066,8 @@ def analyze_chains(contents, functions, time_budget=90.0):
                     break
         if not changed:
             break
+    stats["dangerous_params_total"] = sum(len(v) for v in summaries.values())
+    stats["dangerous_functions"] = len(summaries)
 
     # Pass 3: real entry points (request data passed into a function with a dangerous parameter).
     results, seen = [], set()
@@ -1071,20 +1094,46 @@ def analyze_chains(contents, functions, time_budget=90.0):
                 continue
             _, calls = analyze_unit(rel, lines, linenos, lang, [], text, None, True, callable_names, def_starts)
             for call in calls:
-                for callee in by_name.get(call["name"], []):
+                stats["request_data_passed_to_known_function"] += 1
+                callees = by_name.get(call["name"], [])
+                if not callees:
+                    continue
+                for callee in callees:
                     for j in tainted_param_indexes(call, callee):
                         path = summaries.get(callee["key"], {}).get(j)
                         if not path:
+                            stats["callee_param_not_dangerous"] += 1
                             continue
                         steps = [{"file": rel, "func": unit_name, "line": call["line"]}] + path["steps"]
                         files = chain_files(steps)
                         if len(set(files)) < 2 or len(set(files)) > MAX_CHAIN_FILES:
+                            stats["same_file_flow_ignored"] += 1
                             continue
                         sig = (steps[0]["file"], steps[0]["line"], steps[-1]["file"], steps[-1]["line"])
                         if sig in seen:
                             continue
                         seen.add(sig)
                         results.append((steps, path))
+    stats["chains_found"] = len(results)
+
+    if debug_on():
+        debug("---- chain engine diagnostics ----")
+        for key in ("functions", "distinct_names", "callable_names", "skipped_ambiguous_names",
+                    "functions_without_params", "functions_too_big", "params_reaching_sink_directly",
+                    "params_forwarding_to_other_functions", "params_reaching_sink_via_chain",
+                    "dangerous_functions", "dangerous_params_total",
+                    "request_data_passed_to_known_function", "callee_param_not_dangerous",
+                    "same_file_flow_ignored", "chains_found", "time_budget_hit"):
+            debug(f"{key:<42} {stats.get(key, 0)}")
+        sample = [(v, k) for k, v in summaries.items()][:8]
+        for table, key in sample:
+            first = next(iter(table.values()))
+            debug(f"dangerous function: {key} -> {first['rule']['name']}")
+        if not summaries:
+            debug("No function has a parameter that reaches a sink. If this repo has helper functions "
+                  "with SQL/path/exec sinks, the function or sink patterns are not being matched.")
+        elif stats["request_data_passed_to_known_function"] == 0:
+            debug("Dangerous helpers exist, but no request data is passed into a uniquely named function.")
 
     findings = []
     for steps, path in results:
@@ -1507,6 +1556,7 @@ def main():
     ap.add_argument("--workers", type=int, default=20, help="Parallel workers (default 20)")
     ap.add_argument("--no-chain", action="store_true", help="Disable cross-file chain analysis")
     ap.add_argument("--chain-time", type=float, default=90.0, help="Chain analysis time budget in seconds")
+    ap.add_argument("--debug", action="store_true", help="Print chain engine diagnostics (same as CHAINHAWK_DEBUG=1)")
     ap.add_argument("--no-git", action="store_true", help="Download a ZIP instead of using git clone")
     ap.add_argument("--create-issue", action="store_true", help="Create a GitHub issue (needs GITHUB_TOKEN)")
     ap.add_argument("--yes", action="store_true", help="Skip the confirmation prompt for --create-issue")
@@ -1514,6 +1564,9 @@ def main():
                     help="Exit with code 1 if a finding at or above this severity exists")
     ap.add_argument("--keep", action="store_true", help="Keep downloaded repository folder")
     args = ap.parse_args()
+
+    if args.debug:
+        os.environ["CHAINHAWK_DEBUG"] = "1"
 
     print(banner_text())
     url = args.url
