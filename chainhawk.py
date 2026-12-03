@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ChainHawk v6.3 - Taint-aware static scanner with cross-file chain analysis.
+ChainHawk v6.4 - Taint-aware static scanner with cross-file chain analysis.
 
 Usage:
     python3 chainhawk.py --url https://github.com/owner/repo
@@ -8,6 +8,7 @@ Usage:
     python3 chainhawk.py --path . --json results.json --graph chains.mmd --poc poc.md
     python3 chainhawk.py --path . --fail-on high
     python3 chainhawk.py --path . --debug                 (chain engine diagnostics)
+    python3 chainhawk.py --path . --loose-chains          (also match calls by function name only)
     python3 chainhawk.py --url https://github.com/owner/repo --create-issue   (needs GITHUB_TOKEN)
 
 Only scan code you own or are authorized to test.
@@ -19,6 +20,7 @@ import html
 import io
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -37,7 +39,7 @@ try:
 except ImportError:
     requests = None
 
-VERSION = "6.3"
+VERSION = "6.4"
 
 if os.name == "nt":
     os.system("")  # enables ANSI escape sequences on Windows 10+ terminals
@@ -78,7 +80,7 @@ def banner_text():
         rows.append(row)
     line = paint("=" * 66, 244)
     tagline = paint(f"  v{VERSION}  ", 15, bold=True) + paint("Hunt Bugs Across The Entire Chain", 213, bold=True)
-    features = paint("  Cross-file chains | Python AST | Parallel scan | PoC | File graph", 117)
+    features = paint("  Import-aware chains | Python AST | Parallel scan | PoC | File graph", 117)
     warning = paint("  Only scan code you own or are authorized to test.", 220)
     return "\n" + "\n".join(rows) + "\n" + line + "\n" + tagline + "\n" + features + "\n" + warning + "\n" + line + "\n"
 
@@ -135,11 +137,19 @@ DUMMY_WORDS = ("testing", "dummy", "example", "sample", "placeholder", "your_", 
                "xxx", "test123", "changeme_example", "lorem")
 IDENT = r"[A-Za-z_$][\w$]*"
 VALIDATOR_RE = re.compile(r"(?i)valid|sanitiz|escape|clean|filter|check|verify")
+BUILD_FILE_RE = re.compile(
+    r"(?i)(?:^|/)(?:gruntfile|gulpfile|webpack[\w.-]*|rollup[\w.-]*|vite[\w.-]*|karma[\w.-]*|"
+    r"jest[\w.-]*|babel[\w.-]*|eslint[\w.-]*|protractor[\w.-]*|cypress[\w.-]*|[\w-]+\.config)"
+    r"\.(?:js|ts|cjs|mjs)$")
 
 
 def is_frontend(rel):
     low = "/" + rel.lower()
     return "/frontend/" in low or low.endswith((".component.ts", ".service.ts", ".component.js", ".directive.ts", ".pipe.ts"))
+
+
+def is_build_file(rel):
+    return bool(BUILD_FILE_RE.search(rel))
 
 
 def blank_block_comments(content):
@@ -185,6 +195,7 @@ class Finding:
     group: bool = False
     engine: str = "regex"
     chain: list = field(default_factory=list)
+    explain: str = ""
 
 
 @dataclass
@@ -862,6 +873,7 @@ JS_FUNC_PATTERNS = [
     (re.compile(r"^\s*(" + IDENT + r")\s*:\s*(?:async\s+)?function\s*\*?\s*\w*\s*\(([^)]*)\)"), False),
     (re.compile(r"^\s*(" + IDENT + r")\s*:\s*(?:async\s+)?\(([^)]*)\)\s*=>"), False),
 ]
+DEFAULT_EXPORT_NAME = "__default__"
 JS_STRING_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`")
 
 
@@ -914,8 +926,11 @@ def extract_functions(rel, content, lang):
                 m = pattern.match(raw)
                 if not m or m.group(1) in JS_NOT_FUNCS:
                     continue
+                name = m.group(1)
+                if name == "exports" and re.search(r"module\s*\.\s*exports\s*=", raw):
+                    name = DEFAULT_EXPORT_NAME
                 params = [m.group(2)] if single else js_params(m.group(2))
-                funcs.append({"file": rel, "name": m.group(1), "params": params, "start": i + 1,
+                funcs.append({"file": rel, "name": name, "params": params, "start": i + 1,
                               "end": js_block_end(lines, i), "lang": "js"})
                 break
     for f in funcs:
@@ -968,10 +983,229 @@ class Progress:
 
 
 # ---------------------------------------------------------------------------
+# Import resolution (maps names used in a file to the files that define them)
+# ---------------------------------------------------------------------------
+
+JS_EXTS = (".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs")
+REQ_DESTRUCT_RE = re.compile(r"(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\(\s*['\"]([^'\"]+)['\"]\s*\)")
+REQ_NAMED_RE = re.compile(r"(?:const|let|var)\s+(" + IDENT + r")\s*=\s*require\(\s*['\"]([^'\"]+)['\"]\s*\)"
+                          r"(?:\s*\.\s*(" + IDENT + r"))?")
+IMPORT_RE = re.compile(r"\bimport\s+(?:type\s+)?(?:(" + IDENT + r")\s*,?\s*)?(?:\{([^}]*)\}|\*\s*as\s+(" + IDENT + r"))?"
+                       r"\s*from\s*['\"]([^'\"]+)['\"]")
+NEW_RE = re.compile(r"(?<![\w$])(" + IDENT + r")\s*(?::\s*[^=;(]+?)?=\s*new\s+(" + IDENT + r")\s*\(")
+CLASS_RE = re.compile(r"\bclass\s+(" + IDENT + r")")
+EMPTY_IMPORTS = {"bind": {}, "inst": {}, "classes": set()}
+
+
+def resolve_js_spec(rel, spec, file_set):
+    if not spec.startswith("."):
+        return None
+    base = posixpath.normpath(posixpath.join(posixpath.dirname(rel), spec))
+    if base in file_set:
+        return base
+    for ext in JS_EXTS:
+        if base + ext in file_set:
+            return base + ext
+    for ext in JS_EXTS:
+        cand = posixpath.join(base, "index" + ext)
+        if cand in file_set:
+            return cand
+    return None
+
+
+def split_import_list(text):
+    for part in text.split(","):
+        part = re.sub(r"^\s*type\s+", "", part.strip())
+        if not part:
+            continue
+        if " as " in part:
+            orig, local = [x.strip() for x in part.split(" as ", 1)]
+        else:
+            orig, _, local = part.partition(":")
+            orig = orig.split("=")[0].strip()
+            local = (local or orig).split("=")[0].strip()
+        if re.fullmatch(IDENT, orig or "") and re.fullmatch(IDENT, local or ""):
+            yield orig, local
+
+
+def parse_js_imports(rel, content, file_set):
+    bind, inst = {}, {}
+    for m in REQ_DESTRUCT_RE.finditer(content):
+        target = resolve_js_spec(rel, m.group(2), file_set)
+        if target:
+            for orig, local in split_import_list(m.group(1)):
+                bind[local] = ("named", target, orig)
+    for m in REQ_NAMED_RE.finditer(content):
+        target = resolve_js_spec(rel, m.group(2), file_set)
+        if target:
+            bind[m.group(1)] = ("named", target, m.group(3)) if m.group(3) else ("module", target)
+    for m in IMPORT_RE.finditer(content):
+        default, braces, namespace, spec = m.groups()
+        target = resolve_js_spec(rel, spec, file_set)
+        if not target:
+            continue
+        if default:
+            bind[default] = ("module", target)
+        if namespace:
+            bind[namespace] = ("module", target)
+        if braces:
+            for orig, local in split_import_list(braces):
+                bind[local] = ("named", target, orig)
+    for m in NEW_RE.finditer(content):
+        inst[m.group(1)] = ("name", m.group(2))
+    return {"bind": bind, "inst": inst, "classes": set(CLASS_RE.findall(content))}
+
+
+def build_py_suffix_index(file_set):
+    index = defaultdict(list)
+    for path in file_set:
+        if not path.endswith(".py"):
+            continue
+        parts = path[:-3].split("/")
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        for i in range(len(parts)):
+            index["/".join(parts[i:])].append(path)
+    return index
+
+
+def resolve_py_module(rel, dotted, level, file_set, suffix_index):
+    parts = [p for p in (dotted or "").split(".") if p]
+    sub = "/".join(parts)
+    rel_dir = posixpath.dirname(rel)
+    if level > 0:
+        base = rel_dir
+        for _ in range(level - 1):
+            base = posixpath.dirname(base)
+        bases = [base]
+    else:
+        bases = [rel_dir] if rel_dir == "" else [rel_dir, ""]
+    for base in bases:
+        if sub:
+            stem = posixpath.normpath(posixpath.join(base, sub))
+            candidates = [stem + ".py", stem + "/__init__.py"]
+        else:
+            candidates = [posixpath.join(base, "__init__.py")] if level > 0 else []
+        for cand in candidates:
+            if cand in file_set:
+                return cand
+    if level == 0 and sub:
+        hits = suffix_index.get(sub, [])
+        if len(hits) == 1:
+            return hits[0]
+    return None
+
+
+def parse_py_imports(rel, content, file_set, suffix_index):
+    bind, inst = {}, {}
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError, RecursionError):
+        return EMPTY_IMPORTS
+    classes = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            classes.add(node.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                target = resolve_py_module(rel, alias.name, 0, file_set, suffix_index)
+                if target:
+                    bind[alias.asname or alias.name.split(".")[-1]] = ("module", target)
+                if not alias.asname and "." in alias.name:
+                    first = resolve_py_module(rel, alias.name.split(".")[0], 0, file_set, suffix_index)
+                    if first:
+                        bind[alias.name.split(".")[0]] = ("module", first)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            for alias in node.names:
+                local = alias.asname or alias.name
+                sub = resolve_py_module(rel, (module + "." + alias.name) if module else alias.name,
+                                        node.level, file_set, suffix_index)
+                if sub:
+                    bind[local] = ("module", sub)
+                    continue
+                target = resolve_py_module(rel, module, node.level, file_set, suffix_index)
+                if target:
+                    bind[local] = ("named", target, alias.name)
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            func = node.value.func
+            ref = None
+            if isinstance(func, ast.Name) and func.id[:1].isupper():
+                ref = ("name", func.id)
+            elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.attr[:1].isupper():
+                ref = ("attr", func.value.id, func.attr)
+            if ref:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        inst[target.id] = ref
+                    elif isinstance(target, ast.Attribute):
+                        inst[target.attr] = ref
+    return {"bind": bind, "inst": inst, "classes": classes}
+
+
+def build_resolver(functions, imports, strict):
+    by_name, by_file_name = defaultdict(list), defaultdict(list)
+    for f in functions:
+        by_name[f["name"]].append(f)
+        by_file_name[(f["file"], f["name"])].append(f)
+
+    def in_file(path, name):
+        return by_file_name.get((path, name), [])
+
+    def class_target(info, rel, ref):
+        if ref[0] == "name":
+            bound = info["bind"].get(ref[1])
+            if bound:
+                return bound[1]
+            if ref[1] in info["classes"] or by_file_name.get((rel, ref[1])):
+                return rel
+            return None
+        bound = info["bind"].get(ref[1])
+        return bound[1] if bound else None
+
+    def resolve(rel, call):
+        info = imports.get(rel) or EMPTY_IMPORTS
+        name, recvs, out = call["name"], call.get("recv", []), []
+        if not recvs:
+            bound = info["bind"].get(name)
+            if bound:
+                if bound[0] == "named":
+                    out += in_file(bound[1], bound[2])
+                else:
+                    out += in_file(bound[1], name) + in_file(bound[1], DEFAULT_EXPORT_NAME)
+            out += in_file(rel, name)
+        else:
+            for recv in recvs:
+                if recv in ("this", "self", "cls"):
+                    out += in_file(rel, name)
+                    continue
+                bound = info["bind"].get(recv)
+                if bound:
+                    out += in_file(bound[1], name)
+                ref = info["inst"].get(recv)
+                if ref:
+                    target = class_target(info, rel, ref)
+                    if target:
+                        out += in_file(target, name)
+        if not out and not strict:
+            cands = by_name.get(name, [])
+            if 0 < len(cands) <= 3 and name not in CALL_STOP and len(name) >= 3:
+                out = list(cands)
+        seen, unique = set(), []
+        for f in out:
+            if f["key"] not in seen:
+                seen.add(f["key"])
+                unique.append(f)
+        return unique
+
+    return resolve, by_name
+
+
+# ---------------------------------------------------------------------------
 # Cross-file chain analysis
 # ---------------------------------------------------------------------------
 
-CALL_RE = re.compile(r"(?<![\w$])(?:[A-Za-z_$][\w$]*\s*\.\s*)*([A-Za-z_$][\w$]*)\s*\(")
+CALL_RE = re.compile(r"(?<![\w$])((?:[A-Za-z_$][\w$]*\s*\.\s*)*)([A-Za-z_$][\w$]*)\s*\(")
 CALL_STOP = {"get", "set", "post", "put", "delete", "init", "main", "json", "log", "print", "len",
              "str", "int", "map", "filter", "then", "next", "use", "emit", "require", "append",
              "push", "join", "split", "format", "open", "write", "read", "close", "keys",
@@ -980,8 +1214,20 @@ DEF_PREFIXES = ("def ", "async def ", "function ", "export function", "async fun
                 "export default function", "export async function")
 
 
+def call_receivers(chain_text):
+    segs = re.findall(IDENT, chain_text or "")
+    if not segs:
+        return []
+    if len(segs) == 1:
+        return [segs[0]]
+    recvs = [segs[-1]]
+    if segs[0] not in ("this", "self", "cls"):
+        recvs.append(segs[0])
+    return recvs
+
+
 def analyze_unit(rel, lines, linenos, lang, rules, content, seed, use_sources,
-                 callable_names, def_starts):
+                 known_names, def_starts):
     """Walk the given lines; return (tainted sinks, tainted calls to known functions)."""
     state, cache = TaintState(), {}
     sinks, calls = [], []
@@ -1012,8 +1258,8 @@ def analyze_unit(rel, lines, linenos, lang, rules, content, seed, use_sources,
                     sinks.append({"rule": item, "line": ln, "code": raw.strip()[:200]})
 
             for m in CALL_RE.finditer(raw):
-                name = m.group(1)
-                if name not in callable_names:
+                name = m.group(2)
+                if name not in known_names:
                     continue
                 args = split_args(build_context(lines, ln - 1, m.end(), 8))
                 pos, kw = [], {}
@@ -1024,7 +1270,8 @@ def analyze_unit(rel, lines, linenos, lang, rules, content, seed, use_sources,
                     else:
                         pos.append(bool(taint_in_text(arg, state, ln, use_sources)))
                 if any(pos) or any(kw.values()):
-                    calls.append({"line": ln, "name": name, "pos": pos, "kw": kw})
+                    calls.append({"line": ln, "name": name, "recv": call_receivers(m.group(1)),
+                                  "pos": pos, "kw": kw})
 
         update_regex_state(state, lines, ln - 1, use_sources)
     return sinks, calls
@@ -1046,21 +1293,47 @@ def chain_files(steps):
     return out
 
 
-def analyze_chains(contents, functions, time_budget=90.0):
+def explain_chain(items, rule_item):
+    steps = items[0][0]
+    first, last, middle = steps[0], steps[-1], steps[1:-1]
+    text = (f"Untrusted input (request data, argv or input()) enters in {first['file']} "
+            f"({first['func']}(), line {first['line']})")
+    if middle:
+        text += " and is passed through " + ", then ".join(
+            f"{s['func']}() in {s['file']}" for s in middle)
+    text += (f" until it reaches a {rule_item['name']} sink in {last['file']} "
+             f"({last['func']}(), line {last['line']}).")
+    validators = [s["func"] for s in middle if VALIDATOR_RE.search(s["func"])]
+    if validators:
+        text += (" It passes through validator-like function(s) " + ", ".join(validators)
+                 + "; confirm they really validate it.")
+    if len(items) > 1:
+        text += f" {len(items) - 1} other entry point(s) reach the same sink."
+    return text
+
+
+def analyze_chains(contents, functions, time_budget=90.0, strict=True):
     """Find source -> ... -> sink data-flow chains that span 2 to MAX_CHAIN_FILES files."""
     started = time.monotonic()
-    by_name = defaultdict(list)
-    for f in functions:
-        by_name[f["name"]].append(f)
-    callable_names = {n for n, fs in by_name.items() if len(fs) <= 3 and n not in CALL_STOP and len(n) >= 3}
+    file_set = set(contents)
+    suffix_index = build_py_suffix_index(file_set)
+    imports = {}
+    for rel, text in contents.items():
+        lang = detect_language(rel)
+        if lang == "py":
+            imports[rel] = parse_py_imports(rel, text, file_set, suffix_index)
+        elif lang == "js":
+            imports[rel] = parse_js_imports(rel, text, file_set)
+    resolve, by_name = build_resolver(functions, imports, strict)
+    known_names = set(by_name) | {local for info in imports.values() for local in info["bind"]}
     def_starts = {(f["file"], f["start"]) for f in functions}
     lines_cache = {rel: text.splitlines() for rel, text in contents.items()}
     summaries, param_calls = {}, {}
     stats = Counter()
     stats["functions"] = len(functions)
     stats["distinct_names"] = len(by_name)
-    stats["callable_names"] = len(callable_names)
-    stats["skipped_ambiguous_names"] = sum(1 for n, fs in by_name.items() if len(fs) > 3)
+    stats["imports_resolved"] = sum(len(v["bind"]) for v in imports.values())
+    stats["instances_tracked"] = sum(len(v["inst"]) for v in imports.values())
     stats["functions_without_params"] = sum(1 for f in functions if not f["params"])
 
     def rules_for(lang):
@@ -1084,7 +1357,7 @@ def analyze_chains(contents, functions, time_budget=90.0):
         for idx, param in enumerate(f["params"]):
             sinks, calls = analyze_unit(f["file"], lines, list(range(f["start"], f["end"] + 1)), f["lang"],
                                         rules_for(f["lang"]), contents[f["file"]], param, False,
-                                        callable_names, def_starts)
+                                        known_names, def_starts)
             if sinks:
                 best = max(sinks, key=lambda s: s["rule"]["score"])
                 summaries.setdefault(f["key"], {})[idx] = {
@@ -1104,7 +1377,7 @@ def analyze_chains(contents, functions, time_budget=90.0):
                 continue
             done = False
             for call in calls:
-                for callee in by_name.get(call["name"], []):
+                for callee in resolve(f["file"], call):
                     if callee["key"] == key:
                         continue
                     for j in tainted_param_indexes(call, callee):
@@ -1127,7 +1400,7 @@ def analyze_chains(contents, functions, time_budget=90.0):
     stats["dangerous_params_total"] = sum(len(v) for v in summaries.values())
     stats["dangerous_functions"] = len(summaries)
 
-    # Pass 3: real entry points (request data passed into a function with a dangerous parameter).
+    # Pass 3: real entry points (untrusted data passed into a function with a dangerous parameter).
     results, seen = [], set()
     by_file = defaultdict(list)
     for f in functions:
@@ -1150,10 +1423,12 @@ def analyze_chains(contents, functions, time_budget=90.0):
         for unit_name, linenos in units:
             if not linenos:
                 continue
-            _, calls = analyze_unit(rel, lines, linenos, lang, [], text, None, True, callable_names, def_starts)
+            _, calls = analyze_unit(rel, lines, linenos, lang, [], text, None, True, known_names, def_starts)
             for call in calls:
-                stats["request_data_passed_to_known_function"] += 1
-                for callee in by_name.get(call["name"], []):
+                stats["untrusted_data_passed_to_known_name"] += 1
+                callees = resolve(rel, call)
+                stats["calls_resolved" if callees else "calls_unresolved"] += 1
+                for callee in callees:
                     for j in tainted_param_indexes(call, callee):
                         path = summaries.get(callee["key"], {}).get(j)
                         if not path:
@@ -1171,7 +1446,6 @@ def analyze_chains(contents, functions, time_budget=90.0):
                         results.append((steps, path))
     stats["chain_paths_found"] = len(results)
 
-    # Group paths that end at the same sink into one finding.
     grouped = {}
     for steps, path in results:
         key = (path["rule"]["id"], steps[-1]["file"], steps[-1]["line"])
@@ -1180,20 +1454,24 @@ def analyze_chains(contents, functions, time_budget=90.0):
 
     if debug_on():
         debug("---- chain engine diagnostics ----")
-        for key in ("functions", "distinct_names", "callable_names", "skipped_ambiguous_names",
+        debug(f"{'resolution mode':<42} {'strict (import-aware)' if strict else 'loose (name fallback)'}")
+        for key in ("functions", "distinct_names", "imports_resolved", "instances_tracked",
                     "functions_without_params", "functions_too_big", "params_reaching_sink_directly",
                     "params_forwarding_to_other_functions", "params_reaching_sink_via_chain",
                     "dangerous_functions", "dangerous_params_total",
-                    "request_data_passed_to_known_function", "callee_param_not_dangerous",
-                    "same_file_flow_ignored", "chain_paths_found", "chains_found", "time_budget_hit"):
+                    "untrusted_data_passed_to_known_name", "calls_resolved", "calls_unresolved",
+                    "callee_param_not_dangerous", "same_file_flow_ignored",
+                    "chain_paths_found", "chains_found", "time_budget_hit"):
             debug(f"{key:<42} {stats.get(key, 0)}")
         for key, table in list(summaries.items())[:8]:
             first = next(iter(table.values()))
             debug(f"dangerous function: {key} -> {first['rule']['name']}")
         if not summaries:
             debug("No function has a parameter that reaches a sink.")
-        elif stats["request_data_passed_to_known_function"] == 0:
-            debug("Dangerous helpers exist, but no request data is passed into a uniquely named function.")
+        elif stats["untrusted_data_passed_to_known_name"] == 0:
+            debug("Dangerous helpers exist, but no untrusted data is passed into a function that is defined in this repo.")
+        elif strict and stats["calls_unresolved"] > stats["calls_resolved"]:
+            debug("Many calls could not be resolved through imports. Try --loose-chains to compare.")
 
     findings = []
     for items in grouped.values():
@@ -1220,7 +1498,8 @@ def analyze_chains(contents, functions, time_budget=90.0):
             family="chain:" + rule_item["id"], severity=rule_item["severity"],
             score=min(10.0, round(rule_item["score"] + 0.1 * (len(files) - 1), 1)),
             cwe=rule_item["cwe"], fix=rule_item["fix"], verify=rule_item["verify"],
-            confidence=confidence, engine="chain", chain=steps))
+            confidence=confidence, engine="chain", chain=steps,
+            explain=explain_chain(items, rule_item)))
     return findings
 
 
@@ -1279,7 +1558,11 @@ def run_parallel(tasks, workers, progress):
     return results
 
 
-def scan_folder(root, workers=20, chains=True, chain_time=90.0):
+def chain_eligible(rel):
+    return not is_frontend(rel) and not is_build_file(rel)
+
+
+def scan_folder(root, workers=20, chains=True, chain_time=90.0, strict=True):
     stage(1, 3, "Collecting source files...")
     files = collect_files(root)
     stage(2, 3, f"Scanning {len(files)} files with {workers} parallel workers...")
@@ -1299,13 +1582,14 @@ def scan_folder(root, workers=20, chains=True, chain_time=90.0):
         if res.get("content") is not None:
             contents[res["rel"]] = res["content"]
 
-    backend_funcs = [f for f in functions if not is_frontend(f["file"])]
-    backend_contents = {k: v for k, v in contents.items() if not is_frontend(k)}
-    if chains and backend_funcs:
-        skipped = len(functions) - len(backend_funcs)
-        note = f", {skipped} frontend functions excluded" if skipped else ""
-        stage(3, 3, f"Cross-file chain analysis ({len(backend_funcs)} functions{note})...")
-        chain_findings = analyze_chains(backend_contents, backend_funcs, chain_time)
+    eligible_funcs = [f for f in functions if chain_eligible(f["file"])]
+    eligible_contents = {k: v for k, v in contents.items() if chain_eligible(k)}
+    if chains and eligible_funcs:
+        skipped = len(functions) - len(eligible_funcs)
+        note = f", {skipped} frontend/build functions excluded" if skipped else ""
+        mode = "import-aware" if strict else "loose name matching"
+        stage(3, 3, f"Cross-file chain analysis ({len(eligible_funcs)} functions{note}; {mode})...")
+        chain_findings = analyze_chains(eligible_contents, eligible_funcs, chain_time, strict)
         sinks = {(c.file, c.line, c.family.split(":", 1)[1]) for c in chain_findings}
         findings = [f for f in findings if not (f.confidence == "Low" and (f.file, f.line, f.family) in sinks)]
         findings.extend(chain_findings)
@@ -1521,6 +1805,7 @@ code{color:#64d2ff}.box{background:#1a1a22;padding:20px;border-radius:12px;margi
 .fill{height:100%;background:linear-gradient(90deg,#34c759,#ffcc00,#ff9500,#ff2d55)}
 .badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;background:#333;margin-left:6px}
 .graph{overflow:auto;background:#0d0d14;border-radius:8px;padding:6px;margin:8px 0}
+.why{background:#14202b;border-left:3px solid #64d2ff;padding:8px 10px;border-radius:6px;margin:8px 0;color:#cfe8ff}
 h1{background:linear-gradient(90deg,#00e5ff,#7c4dff,#ff4081);-webkit-background-clip:text;background-clip:text;color:transparent}
 details{margin-top:8px;color:#ccc}summary{cursor:pointer;color:#ffd60a}.note{color:#aaa;font-size:13px}
 """
@@ -1536,12 +1821,13 @@ def generate_html(findings, total, risk, target):
     cards = []
     for f in sorted(findings, key=weighted, reverse=True):
         graph = f"<div class='graph'>{chain_svg(f.chain)}</div>" if f.chain else ""
+        why = f"<div class='why'><b>Why:</b> {esc(f.explain)}</div>" if f.explain else ""
         cards.append(
             f"<div class='card' style='border-left:5px solid {SEV_COLOR[f.severity]}'>"
             f"<b>[{esc(f.severity)} {f.score}] {esc(f.name)}</b>"
             f"<span class='badge'>{esc(f.cwe)}</span><span class='badge'>Confidence: {esc(f.confidence)}</span>"
             f"<span class='badge'>Engine: {esc(f.engine)}</span><br>"
-            f"<code>{esc(f.file)}:{f.line}</code>{graph}<pre>{esc(f.code)}</pre>"
+            f"<code>{esc(f.file)}:{f.line}</code>{why}{graph}<pre>{esc(f.code)}</pre>"
             f"<p>Fix: {esc(f.fix)}</p><details><summary>How to verify</summary><p>{esc(f.verify)}</p>"
             f"<p class='note'>Only test systems you own or are authorized to test.</p></details></div>")
     body = "".join(cards) if cards else "<h3>No findings from the current rule set.</h3>"
@@ -1572,6 +1858,8 @@ def build_poc(findings, target, minimum="High"):
         out += [f"## {n}. {f.name}", "",
                 f"- Severity: {f.severity} ({f.score}/10)", f"- Confidence: {f.confidence}",
                 f"- CWE: {f.cwe}", f"- Location: `{f.file}:{f.line}`", ""]
+        if f.explain:
+            out += ["### Why this is flagged", "", f.explain, ""]
         if f.chain:
             out += ["### Data-flow chain", ""]
             for i, s in enumerate(f.chain):
@@ -1629,6 +1917,8 @@ def main():
     ap.add_argument("--truth", help="Ground-truth JSON file for recall measurement")
     ap.add_argument("--workers", type=int, default=20, help="Parallel workers (default 20)")
     ap.add_argument("--no-chain", action="store_true", help="Disable cross-file chain analysis")
+    ap.add_argument("--loose-chains", action="store_true",
+                    help="Also match calls by unique function name when imports cannot resolve them")
     ap.add_argument("--chain-time", type=float, default=90.0, help="Chain analysis time budget in seconds")
     ap.add_argument("--debug", action="store_true", help="Print chain engine diagnostics (same as CHAINHAWK_DEBUG=1)")
     ap.add_argument("--no-git", action="store_true", help="Download a ZIP instead of using git clone")
@@ -1663,7 +1953,8 @@ def main():
         else:
             tmp = tempfile.mkdtemp(prefix="chainhawk_")
             root, target = fetch_repo(url, tmp, use_git=not args.no_git), url
-        findings, total = scan_folder(root, args.workers, not args.no_chain, args.chain_time)
+        findings, total = scan_folder(root, args.workers, not args.no_chain, args.chain_time,
+                                      strict=not args.loose_chains)
     except Exception as exc:
         print(f"[!] Error: {exc}")
         return 2
@@ -1684,8 +1975,11 @@ def main():
     for f in sorted(findings, key=weighted, reverse=True)[:25]:
         tag = paint(f"[{f.severity:<8} {f.score:<4} {f.confidence:<6}]", SEV_ANSI[f.severity])
         print(f" {tag} {f.name} - {f.file}:{f.line}")
+    if chains:
+        print(paint("\nChains found:", 213, bold=True))
     for f in chains[:10]:
-        print(paint("   chain: ", 213) + " -> ".join(chain_files(f.chain)))
+        print(paint("  chain: ", 213) + " -> ".join(chain_files(f.chain)))
+        print(paint("   why:  ", 244) + paint(f.explain, 250))
 
     if args.truth:
         if not os.path.isfile(args.truth):
